@@ -302,6 +302,14 @@ class JobRunner extends EventEmitter {
       hasFiles: hasEditableFiles,
     })
 
+    // When panel_override is active and panel strategy is 'auto', coalesce caller's homogeneous
+    // strategy='parallel' into 'auto' (single-call cloud role packing) to avoid double-coordinator slowdowns & quota burn
+    const hasHeterogeneousSubagents = Array.isArray(subagents) &&
+      new Set(subagents.map(s => `${s.effort}|${s.model}|${s.mode}`)).size > 1
+    if (usePanelOverride && settings.default_strategy === 'auto' && strategy === 'parallel' && !hasHeterogeneousSubagents) {
+      strategy = 'auto'
+    }
+
     const orchDecision = shouldUseLocalOrchestrator({
       strategy,
       subagents,
