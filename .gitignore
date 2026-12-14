@@ -1,0 +1,9 @@
+.env
+*.log
+*.tmp
+.DS_Store
+node_modules/
+dot-jobs.json
+jobs.json
+settings.json
+cli-maps.json

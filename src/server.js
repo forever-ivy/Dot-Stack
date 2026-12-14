@@ -1,0 +1,139 @@
+'use strict'
+
+const http = require('node:http')
+const { loadConfig } = require('./config')
+const { SettingsStore } = require('./settings-store')
+const { JobStore } = require('./job-store')
+const { BridgeClient } = require('./bridge-client')
+const { JobRunner } = require('./job-runner')
+const { createMcpHandler } = require('./mcp-handler')
+const { createUiServer, readBodyWithLimit } = require('./ui-server')
+
+function createDotStack(overrides = {}) {
+  const config = loadConfig(overrides)
+  const settingsStore = new SettingsStore(config.settingsFile, config.defaultSettings)
+  const jobStore = new JobStore(config.jobsFile, { maxJobs: config.maxJobs, ttlHours: config.jobTtlHours })
+  const bridgeClient = overrides.bridgeClient || new BridgeClient({ host: config.bridgeHost, port: config.bridgePort })
+  const jobRunner = new JobRunner({ bridgeClient, jobStore, settingsStore })
+  const handleMcp = createMcpHandler({ jobRunner, jobStore, settingsStore })
+
+  // MCP HTTP Server: strictly serves POST /mcp only (safe for Tailscale Funnel exposure surface)
+  const mcpServer = http.createServer(async (req, res) => {
+    const pathname = (req.url || '/').split('?')[0]
+    if (pathname !== '/mcp') {
+      res.writeHead(404, { 'Content-Type': 'application/json' })
+      return res.end('{"error":"not found"}')
+    }
+    if (req.method === 'GET') {
+      res.writeHead(405, { 'Allow': 'POST' })
+      return res.end()
+    }
+    if (req.method !== 'POST') {
+      res.writeHead(405, { 'Allow': 'POST' })
+      return res.end()
+    }
+
+    let raw
+    try {
+      raw = await readBodyWithLimit(req, config.maxBodyBytes)
+    } catch (err) {
+      if (err.code === 'PAYLOAD_TOO_LARGE') {
+        if (!res.writableEnded) {
+          res.writeHead(413, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: err.message }))
+        }
+        return
+      }
+      if (!res.writableEnded) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end('{"error":"request read error"}')
+      }
+      return
+    }
+
+    let msg
+    try {
+      msg = JSON.parse(raw)
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      return res.end('{"error":"bad json"}')
+    }
+
+    try {
+      const out = await handleMcp(msg)
+      if (!out) {
+        res.writeHead(202)
+        return res.end()
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      })
+      res.end(JSON.stringify(out))
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg?.id ?? null,
+        error: { code: -32603, message: err.message },
+      }))
+    }
+  })
+
+  const uiServer = config.uiEnabled
+    ? createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsStore })
+    : null
+
+  async function start() {
+    await new Promise((resolve, reject) => {
+      mcpServer.once('error', reject)
+      mcpServer.listen(config.mcpPort, config.mcpHost, () => {
+        mcpServer.off('error', reject)
+        resolve()
+      })
+    })
+    const actualMcpPort = mcpServer.address().port
+    config.mcpPort = actualMcpPort
+
+    let actualUiPort = null
+    if (uiServer) {
+      await new Promise((resolve, reject) => {
+        uiServer.once('error', reject)
+        uiServer.listen(config.uiPort, config.uiHost, () => {
+          uiServer.off('error', reject)
+          resolve()
+        })
+      })
+      actualUiPort = uiServer.address().port
+      config.uiPort = actualUiPort
+    }
+
+    return { mcpPort: actualMcpPort, uiPort: actualUiPort }
+  }
+
+  async function stop(reason = 'server shutting down') {
+    jobRunner.cancelAll(reason)
+    const closes = []
+    if (mcpServer.listening) {
+      closes.push(new Promise(resolve => mcpServer.close(() => resolve())))
+    }
+    if (uiServer && uiServer.listening) {
+      closes.push(new Promise(resolve => uiServer.close(() => resolve())))
+    }
+    await Promise.all(closes)
+  }
+
+  return {
+    config,
+    settingsStore,
+    jobStore,
+    bridgeClient,
+    jobRunner,
+    mcpServer,
+    uiServer,
+    start,
+    stop,
+  }
+}
+
+module.exports = { createDotStack }

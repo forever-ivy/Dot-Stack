@@ -1,0 +1,162 @@
+'use strict'
+
+const fs = require('node:fs')
+const { atomicWriteJson } = require('./config')
+
+function stripLargeFileContents(args) {
+  if (!args || typeof args !== 'object') return {}
+  const { files, ...rest } = args
+  const out = { ...rest }
+  if (Array.isArray(files) && files.length > 0) {
+    out.filesMeta = files.map(f => ({
+      name: String(f?.name || ''),
+      bytes: typeof f?.content === 'string' ? Buffer.byteLength(f.content) : 0,
+    }))
+  }
+  return out
+}
+
+class JobStore {
+  constructor(filePath, { maxJobs = 50, ttlHours = 72 } = {}) {
+    this.filePath = filePath
+    this.maxJobs = maxJobs
+    this.ttlHours = ttlHours
+    this.jobs = {}
+    this._loadAndRecover()
+  }
+
+  _loadAndRecover() {
+    let loaded = {}
+    let hadFile = false
+    try {
+      const raw = fs.readFileSync(this.filePath, 'utf8')
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        loaded = parsed
+        hadFile = true
+      }
+    } catch {
+      loaded = {}
+    }
+
+    let dirty = false
+    for (const id of Object.keys(loaded)) {
+      const job = loaded[id]
+      if (!job || typeof job !== 'object') {
+        delete loaded[id]
+        dirty = true
+        continue
+      }
+      if (job.status === 'running') {
+        job.status = 'interrupted'
+        job.error = 'process restarted'
+        job.finishedAt = job.finishedAt || new Date().toISOString()
+        dirty = true
+      }
+      if (job.args && Array.isArray(job.args.files)) {
+        job.args = stripLargeFileContents(job.args)
+        dirty = true
+      }
+    }
+
+    this.jobs = loaded
+    const pruned = this._prune()
+    if (dirty || pruned || (hadFile && Object.keys(this.jobs).length === 0)) {
+      this.save()
+    }
+  }
+
+  _prune() {
+    const now = Date.now()
+    const ttlMs = this.ttlHours * 3600 * 1000
+    let changed = false
+
+    const entries = Object.values(this.jobs)
+    for (const job of entries) {
+      if (job.status === 'running') continue
+      const ts = Date.parse(job.finishedAt || job.createdAt || '') || 0
+      if (ts > 0 && now - ts > ttlMs) {
+        delete this.jobs[job.id]
+        changed = true
+      }
+    }
+
+    const remaining = Object.values(this.jobs)
+      .sort((a, b) => (Date.parse(a.createdAt || '') || 0) - (Date.parse(b.createdAt || '') || 0))
+
+    if (remaining.length > this.maxJobs) {
+      const toRemove = remaining.length - this.maxJobs
+      let removed = 0
+      for (const job of remaining) {
+        if (removed >= toRemove) break
+        if (job.status === 'running') continue
+        delete this.jobs[job.id]
+        removed++
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  create(job) {
+    const stored = {
+      ...job,
+      args: stripLargeFileContents(job.args),
+    }
+    this.jobs[stored.id] = stored
+    this._prune()
+    this.save()
+    return stored
+  }
+
+  get(id) {
+    return this.jobs[id] || null
+  }
+
+  update(id, patch) {
+    const existing = this.jobs[id]
+    if (!existing) return null
+    Object.assign(existing, patch)
+    this._prune()
+    this.save()
+    return existing
+  }
+
+  list(limit = 30) {
+    return Object.values(this.jobs)
+      .sort((a, b) => (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0))
+      .slice(0, limit)
+  }
+
+  countRunning() {
+    let n = 0
+    for (const job of Object.values(this.jobs)) {
+      if (job.status === 'running') n++
+    }
+    return n
+  }
+
+  getRunningIds() {
+    return Object.values(this.jobs).filter(j => j.status === 'running').map(j => j.id)
+  }
+
+  markAllRunningInterrupted(reason = 'server shutting down') {
+    let changed = false
+    const now = new Date().toISOString()
+    for (const job of Object.values(this.jobs)) {
+      if (job.status === 'running') {
+        job.status = 'interrupted'
+        job.error = reason
+        job.finishedAt = now
+        changed = true
+      }
+    }
+    if (changed) this.save()
+  }
+
+  save() {
+    atomicWriteJson(this.filePath, this.jobs)
+  }
+}
+
+module.exports = { JobStore, stripLargeFileContents }

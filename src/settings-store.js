@@ -1,0 +1,116 @@
+'use strict'
+
+const fs = require('node:fs')
+const { VALID_EFFORTS, VALID_MODES, atomicWriteJson } = require('./config')
+
+class SettingsStore {
+  constructor(filePath, defaults) {
+    this.filePath = filePath
+    this.defaults = { ...defaults }
+    this.state = { ...defaults }
+    this._load()
+  }
+
+  _load() {
+    try {
+      const raw = fs.readFileSync(this.filePath, 'utf8')
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        this.state = this._validatePatch(parsed, this.defaults)
+      }
+    } catch {
+      // First run or unreadable file: stick to defaults
+    }
+  }
+
+  _validatePatch(patch, base) {
+    const next = { ...base }
+    if (patch.default_effort !== undefined) {
+      if (!VALID_EFFORTS.includes(patch.default_effort)) {
+        throw new Error(`Invalid default_effort: ${patch.default_effort}. Must be one of: ${VALID_EFFORTS.join(', ')}`)
+      }
+      next.default_effort = patch.default_effort
+    }
+    if (patch.max_effort !== undefined) {
+      if (patch.max_effort === null || patch.max_effort === '' || patch.max_effort === 'none') {
+        next.max_effort = null
+      } else if (VALID_EFFORTS.includes(patch.max_effort)) {
+        next.max_effort = patch.max_effort
+      } else {
+        throw new Error(`Invalid max_effort: ${patch.max_effort}. Must be null or one of: ${VALID_EFFORTS.join(', ')}`)
+      }
+    }
+    if (patch.default_count !== undefined) {
+      const c = Number(patch.default_count)
+      if (!Number.isInteger(c) || c < 1 || c > 4) {
+        throw new Error('default_count must be an integer between 1 and 4')
+      }
+      next.default_count = c
+    }
+    if (patch.default_model !== undefined) {
+      if (typeof patch.default_model !== 'string' || !/^gpt-\d[\w.-]*$/.test(patch.default_model.trim())) {
+        throw new Error('default_model must be a valid GPT model id (e.g. gpt-6.3-astra)')
+      }
+      next.default_model = patch.default_model.trim()
+    }
+    if (patch.default_mode !== undefined) {
+      if (!VALID_MODES.includes(patch.default_mode)) {
+        throw new Error(`default_mode must be one of: ${VALID_MODES.join(', ')}`)
+      }
+      next.default_mode = patch.default_mode
+    }
+    if (patch.max_concurrency !== undefined) {
+      const m = Number(patch.max_concurrency)
+      if (!Number.isInteger(m) || m < 1 || m > 8) {
+        throw new Error('max_concurrency must be an integer between 1 and 8')
+      }
+      next.max_concurrency = m
+    }
+    if (patch.job_timeout_ms !== undefined) {
+      const t = Number(patch.job_timeout_ms)
+      if (!Number.isInteger(t) || t < 5000 || t > 3600000) {
+        throw new Error('job_timeout_ms must be an integer between 5000 and 3600000')
+      }
+      next.job_timeout_ms = t
+    }
+    if (patch.idle_timeout_ms !== undefined) {
+      const t = Number(patch.idle_timeout_ms)
+      if (!Number.isInteger(t) || t < 5000 || t > 3600000) {
+        throw new Error('idle_timeout_ms must be an integer between 5000 and 3600000')
+      }
+      next.idle_timeout_ms = t
+    }
+    if (patch.structured_subagent_replies !== undefined) {
+      if (typeof patch.structured_subagent_replies !== 'boolean') {
+        throw new Error('structured_subagent_replies must be a boolean')
+      }
+      next.structured_subagent_replies = patch.structured_subagent_replies
+    }
+    return next
+  }
+
+  get() {
+    return { ...this.state }
+  }
+
+  update(patch) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new Error('Settings patch must be an object')
+    }
+    this.state = this._validatePatch(patch, this.state)
+    this.save()
+    return this.get()
+  }
+
+  reset() {
+    this.state = { ...this.defaults }
+    this.save()
+    return this.get()
+  }
+
+  save() {
+    atomicWriteJson(this.filePath, this.state)
+  }
+}
+
+module.exports = { SettingsStore }

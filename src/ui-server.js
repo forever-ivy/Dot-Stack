@@ -1,0 +1,235 @@
+'use strict'
+
+const fs = require('node:fs')
+const http = require('node:http')
+const path = require('node:path')
+const { VALID_EFFORTS, VALID_MODES } = require('./config')
+const pkg = require('../package.json')
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+}
+
+function readBodyWithLimit(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const cl = Number(req.headers['content-length'])
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      const err = new Error(`Payload exceeds limit of ${maxBytes} bytes`)
+      err.code = 'PAYLOAD_TOO_LARGE'
+      return reject(err)
+    }
+    const chunks = []
+    let received = 0
+    let aborted = false
+    req.on('data', chunk => {
+      if (aborted) return
+      received += chunk.length
+      if (received > maxBytes) {
+        aborted = true
+        const err = new Error(`Payload exceeds limit of ${maxBytes} bytes`)
+        err.code = 'PAYLOAD_TOO_LARGE'
+        reject(err)
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (!aborted) resolve(Buffer.concat(chunks).toString('utf8'))
+    })
+    req.on('error', err => {
+      if (!aborted) reject(err)
+    })
+  })
+}
+
+function sendJson(res, status, obj) {
+  if (res.writableEnded) return
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  })
+  res.end(JSON.stringify(obj))
+}
+
+function readCredentialStatus(magpieStateFile) {
+  try {
+    const raw = fs.readFileSync(magpieStateFile, 'utf8')
+    const d = JSON.parse(raw)
+    const u = d.upstreamAuth || (Array.isArray(d.accounts) && d.accounts[0]?.upstreamAuth) || null
+    if (!u || !u.expires) return { available: false }
+    const expiresMs = Number(u.expires)
+    const remainingMs = expiresMs - Date.now()
+    return {
+      available: true,
+      expires_at: new Date(expiresMs).toISOString(),
+      expired: remainingMs <= 0,
+      days_left: Math.round((remainingMs / (86400 * 1000)) * 10) / 10,
+      has_refresh_token: Boolean(u.refreshToken),
+    }
+  } catch {
+    return { available: false }
+  }
+}
+
+function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsStore }) {
+  const uiDir = path.join(config.repoRoot, 'ui')
+  const sseClients = new Set()
+
+  const onRunnerEvent = evt => {
+    const frame = `event: ${evt.type}\ndata: ${JSON.stringify(evt.payload)}\n\n`
+    for (const res of sseClients) {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(frame)
+      } else {
+        sseClients.delete(res)
+      }
+    }
+  }
+
+  jobRunner.on('event', onRunnerEvent)
+
+  const heartbeat = setInterval(() => {
+    for (const res of sseClients) {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(': ping\n\n')
+      } else {
+        sseClients.delete(res)
+      }
+    }
+  }, 20000)
+  heartbeat.unref()
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const pathname = url.pathname
+
+    // Static assets
+    if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html' || pathname === '/styles.css' || pathname === '/app.js')) {
+      const fileName = pathname === '/' ? 'index.html' : pathname.slice(1)
+      const filePath = path.join(uiDir, fileName)
+      try {
+        const data = fs.readFileSync(filePath)
+        const ext = path.extname(fileName)
+        res.writeHead(200, {
+          'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+          'Cache-Control': 'no-store',
+        })
+        res.end(data)
+      } catch {
+        sendJson(res, 404, { error: 'UI asset not found' })
+      }
+      return
+    }
+
+    // SSE stream
+    if (req.method === 'GET' && pathname === '/api/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Connection': 'keep-alive',
+      })
+      res.write(`event: connected\ndata: ${JSON.stringify({ ts: new Date().toISOString() })}\n\n`)
+      sseClients.add(res)
+      req.on('close', () => sseClients.delete(res))
+      return
+    }
+
+    // State & health
+    if (req.method === 'GET' && pathname === '/api/state') {
+      const [bridge, models] = await Promise.all([
+        bridgeClient.checkHealth(),
+        bridgeClient.getModels(),
+      ])
+      const creds = readCredentialStatus(config.magpieStateFile)
+      return sendJson(res, 200, {
+        version: pkg.version,
+        mcp_port: config.mcpPort,
+        ui_port: config.uiPort,
+        bridge_port: config.bridgePort,
+        bridge,
+        models: models.length ? models : [settingsStore.get().default_model],
+        valid_efforts: VALID_EFFORTS,
+        valid_modes: VALID_MODES,
+        running_count: jobStore.countRunning(),
+        settings: settingsStore.get(),
+        credentials: creds,
+      })
+    }
+
+    // Settings
+    if (req.method === 'GET' && pathname === '/api/settings') {
+      return sendJson(res, 200, { settings: settingsStore.get() })
+    }
+
+    if ((req.method === 'PATCH' || req.method === 'POST') && pathname === '/api/settings') {
+      try {
+        const raw = await readBodyWithLimit(req, 64 * 1024)
+        const body = raw ? JSON.parse(raw) : {}
+        const next = body.reset === true ? settingsStore.reset() : settingsStore.update(body)
+        jobRunner._emit('settings_updated', next)
+        return sendJson(res, 200, { settings: next })
+      } catch (err) {
+        const status = err.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400
+        return sendJson(res, status, { error: err.message })
+      }
+    }
+
+    // Jobs list
+    if (req.method === 'GET' && pathname === '/api/jobs') {
+      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 50))
+      const jobs = jobStore.list(limit).map(j => jobRunner.formatJobSummary(j))
+      return sendJson(res, 200, {
+        running_count: jobStore.countRunning(),
+        max_concurrency: settingsStore.get().max_concurrency,
+        jobs,
+      })
+    }
+
+    // Submit job from UI
+    if (req.method === 'POST' && pathname === '/api/jobs') {
+      try {
+        const raw = await readBodyWithLimit(req, config.maxBodyBytes)
+        const body = JSON.parse(raw)
+        const job = jobRunner.submit(body, { source: 'ui' })
+        return sendJson(res, 202, { job: jobRunner.formatJob(job) })
+      } catch (err) {
+        const status = err.code === 'PAYLOAD_TOO_LARGE' ? 413 : err.code === 'CONCURRENCY_LIMIT' ? 429 : 400
+        return sendJson(res, status, { error: err.message, active_job_ids: err.activeJobIds })
+      }
+    }
+
+    // Single job detail
+    const detailMatch = pathname.match(/^\/api\/jobs\/([0-9a-f-]+)$/i)
+    if (req.method === 'GET' && detailMatch) {
+      const job = jobStore.get(detailMatch[1])
+      if (!job) return sendJson(res, 404, { error: 'Job not found' })
+      return sendJson(res, 200, { job: jobRunner.formatJob(job) })
+    }
+
+    // Cancel job
+    const cancelMatch = pathname.match(/^\/api\/jobs\/([0-9a-f-]+)\/cancel$/i)
+    if (req.method === 'POST' && cancelMatch) {
+      const result = jobRunner.cancel(cancelMatch[1])
+      return sendJson(res, result.ok ? 200 : 400, result)
+    }
+
+    return sendJson(res, 404, { error: 'not found' })
+  })
+
+  server.on('close', () => {
+    clearInterval(heartbeat)
+    jobRunner.off('event', onRunnerEvent)
+    for (const res of sseClients) {
+      try { res.end() } catch {}
+    }
+    sseClients.clear()
+  })
+
+  return server
+}
+
+module.exports = { createUiServer, readBodyWithLimit }

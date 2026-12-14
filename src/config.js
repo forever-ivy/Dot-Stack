@@ -1,0 +1,132 @@
+'use strict'
+
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+
+const VALID_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+const VALID_MODES = ['readonly', 'workspace_write']
+const EFFORT_RANK = Object.fromEntries(VALID_EFFORTS.map((e, i) => [e, i]))
+
+function expandHome(p) {
+  if (!p || typeof p !== 'string') return p
+  if (p === '~') return os.homedir()
+  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2))
+  return p
+}
+
+function loadDotEnv(filePath) {
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8')
+    const out = {}
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith('#')) continue
+      const eq = trimmed.indexOf('=')
+      if (eq <= 0) continue
+      const key = trimmed.slice(0, eq).trim()
+      let val = trimmed.slice(eq + 1).trim()
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1)
+      }
+      out[key] = val
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function parseIntOpt(val, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (val === undefined || val === null || val === '') return fallback
+  const n = Number(val)
+  if (!Number.isInteger(n) || n < min || n > max) return fallback
+  return n
+}
+
+function parseBoolOpt(val, fallback) {
+  if (val === undefined || val === null || val === '') return fallback
+  const s = String(val).trim().toLowerCase()
+  if (['1', 'true', 'yes', 'on'].includes(s)) return true
+  if (['0', 'false', 'no', 'off'].includes(s)) return false
+  return fallback
+}
+
+function normalizeEffort(val, fallback) {
+  if (typeof val === 'string' && VALID_EFFORTS.includes(val.trim())) return val.trim()
+  return fallback
+}
+
+function normalizeOptionalEffort(val) {
+  if (val === undefined || val === null || val === '' || val === 'none' || val === 'null') return null
+  if (typeof val === 'string' && VALID_EFFORTS.includes(val.trim())) return val.trim()
+  return null
+}
+
+function clampEffortToCap(effort, maxEffort) {
+  const eff = normalizeEffort(effort, 'high')
+  if (!maxEffort || !VALID_EFFORTS.includes(maxEffort)) {
+    return { applied: eff, clamped: false }
+  }
+  if (EFFORT_RANK[eff] > EFFORT_RANK[maxEffort]) {
+    return { applied: maxEffort, clamped: true }
+  }
+  return { applied: eff, clamped: false }
+}
+
+function loadConfig(overrides = {}) {
+  const repoRoot = path.resolve(__dirname, '..')
+  const dotEnv = overrides.skipDotEnv ? {} : loadDotEnv(path.join(repoRoot, '.env'))
+  const env = { ...dotEnv, ...process.env, ...(overrides.env || {}) }
+
+  const dataDir = path.resolve(expandHome(overrides.dataDir || env.DOT_DATA_DIR || '~/.dot-stack'))
+  const magpieStateFile = path.resolve(expandHome(overrides.magpieStateFile || env.MAGPIE_STATE_FILE || '~/.config/magpie/codex-aeon-state.json'))
+
+  const config = {
+    repoRoot,
+    mcpHost: overrides.mcpHost || env.DOT_MCP_HOST || '127.0.0.1',
+    mcpPort: overrides.mcpPort ?? parseIntOpt(env.DOT_MCP_PORT, 14327, { min: 0, max: 65535 }),
+    uiEnabled: overrides.uiEnabled ?? parseBoolOpt(env.DOT_UI_ENABLED, true),
+    uiHost: overrides.uiHost || env.DOT_UI_HOST || '127.0.0.1',
+    uiPort: overrides.uiPort ?? parseIntOpt(env.DOT_UI_PORT, 14328, { min: 0, max: 65535 }),
+    bridgeHost: overrides.bridgeHost || env.DOT_BRIDGE_HOST || '127.0.0.1',
+    bridgePort: overrides.bridgePort ?? parseIntOpt(env.DOT_BRIDGE_PORT, 14326, { min: 1, max: 65535 }),
+    dataDir,
+    jobsFile: overrides.jobsFile || path.join(dataDir, 'jobs.json'),
+    settingsFile: overrides.settingsFile || path.join(dataDir, 'settings.json'),
+    cliMapsFile: overrides.cliMapsFile || path.join(dataDir, 'cli-maps.json'),
+    magpieStateFile,
+    maxBodyBytes: overrides.maxBodyBytes ?? parseIntOpt(env.DOT_MAX_BODY_BYTES, 2 * 1024 * 1024, { min: 1024, max: 64 * 1024 * 1024 }),
+    maxJobs: overrides.maxJobs ?? parseIntOpt(env.DOT_MAX_JOBS, 50, { min: 5, max: 1000 }),
+    jobTtlHours: overrides.jobTtlHours ?? parseIntOpt(env.DOT_JOB_TTL_HOURS, 72, { min: 1, max: 24 * 365 }),
+    defaultSettings: {
+      default_effort: normalizeEffort(overrides.defaultEffort || env.DOT_DEFAULT_EFFORT, 'high'),
+      max_effort: normalizeOptionalEffort(overrides.maxEffort !== undefined ? overrides.maxEffort : env.DOT_MAX_EFFORT),
+      default_count: overrides.defaultCount ?? parseIntOpt(env.DOT_DEFAULT_COUNT, 2, { min: 1, max: 4 }),
+      default_model: overrides.defaultModel || env.DOT_DEFAULT_MODEL || 'gpt-6.3-astra',
+      default_mode: VALID_MODES.includes(overrides.defaultMode || env.DOT_DEFAULT_MODE) ? (overrides.defaultMode || env.DOT_DEFAULT_MODE) : 'readonly',
+      max_concurrency: overrides.maxConcurrency ?? parseIntOpt(env.DOT_MAX_CONCURRENCY, 2, { min: 1, max: 8 }),
+      job_timeout_ms: overrides.jobTimeoutMs ?? parseIntOpt(env.DOT_JOB_TIMEOUT_MS, 480000, { min: 1000, max: 3600000 }),
+      idle_timeout_ms: overrides.idleTimeoutMs ?? parseIntOpt(env.DOT_IDLE_TIMEOUT_MS, 180000, { min: 1000, max: 3600000 }),
+      structured_subagent_replies: overrides.structuredSubagentReplies ?? parseBoolOpt(env.DOT_STRUCTURED_REPLIES, true),
+    },
+  }
+  return config
+}
+
+function atomicWriteJson(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8')
+  fs.renameSync(tmpPath, filePath)
+}
+
+module.exports = {
+  VALID_EFFORTS,
+  VALID_MODES,
+  EFFORT_RANK,
+  expandHome,
+  clampEffortToCap,
+  loadConfig,
+  atomicWriteJson,
+}
