@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -8,219 +8,184 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Left Sidebar: Live Session Stream -->
+    <!-- Left Rail (Notion / ChatGPT Sidebar) -->
     <aside class="sidebar">
       <div class="sidebar-top">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
-              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/>
-              <circle cx="12" cy="12" r="3.2" fill="currentColor"/>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8"/>
+              <circle cx="12" cy="12" r="3" fill="currentColor"/>
             </svg>
           </span>
           <span class="brand-name">Dot-Stack</span>
-          <span class="brand-ver" id="versionBadge">v1.0</span>
         </div>
 
-        <button class="btn-relay-guide" id="openGuideBtn" type="button">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-          <span>接入与传话提示词</span>
+        <button class="sidebar-action" id="openGuideBtn" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          <span>接入与提示词</span>
         </button>
       </div>
 
-      <div class="sidebar-filter-row">
-        <span class="sidebar-section-label">子代理任务流</span>
-        <select id="statusFilter" class="ghost-select" aria-label="按状态筛选">
+      <div class="sidebar-heading">
+        <span>任务</span>
+        <select id="statusFilter" class="inline-select" aria-label="状态筛选">
           <option value="all">全部</option>
-          <option value="running">运行中</option>
+          <option value="running">进行中</option>
           <option value="done">已完成</option>
           <option value="error">失败</option>
-          <option value="cancelled">已取消</option>
         </select>
       </div>
 
       <div class="job-list" id="jobList">
-        <div class="empty-sidebar">等待 ChatGPT / Antigravity 发来任务…</div>
+        <div class="empty-sidebar">暂无任务</div>
       </div>
 
-      <div class="sidebar-footer">
-        <div class="health-row">
-          <span class="status-dot" id="bridgeDot"></span>
-          <span id="bridgeBadge">Bridge 检查中…</span>
-        </div>
-        <div class="health-sub">
-          <span id="mcpBadge">MCP :14327</span>
-          <span class="sep">·</span>
-          <span id="concurrencyBadge">并发 0/2</span>
-          <span class="sep" id="credSep" hidden>·</span>
-          <span id="credBadge" hidden></span>
-        </div>
+      <div class="sidebar-footer" id="sidebarHealth" title="">
+        <span class="dot" id="bridgeDot"></span>
+        <span id="bridgeBadge">连接中</span>
+        <span class="footer-right" id="concurrencyBadge">0/2</span>
       </div>
     </aside>
 
-    <!-- Main Column -->
+    <!-- Main Surface -->
     <div class="main-col">
-      <!-- Top Parameter Control Bar -->
+      <!-- Clean Top Control Bar -->
       <header class="topbar">
-        <div class="topbar-controls">
-          <div class="control-cluster" title="全局 Effort（改完立刻对 ChatGPT / Antigravity 生效）">
-            <span class="cluster-label">Effort</span>
-            <div class="segmented" id="defaultEffortSeg"></div>
+        <div class="controls-row">
+          <div class="select-wrap" title="全局 Effort">
+            <select id="defaultEffortSelect" class="pill-select" aria-label="Effort"></select>
           </div>
 
-          <div class="control-cluster" title="并行子代理数量">
-            <span class="cluster-label">子代理</span>
-            <div class="segmented segmented-compact" id="defaultCountSeg"></div>
+          <div class="select-wrap" title="并行子代理数量">
+            <select id="defaultCountSelect" class="pill-select" aria-label="子代理数">
+              <option value="1">1 个子代理</option>
+              <option value="2">2 个子代理</option>
+              <option value="3">3 个子代理</option>
+              <option value="4">4 个子代理</option>
+            </select>
           </div>
 
-          <select id="defaultModeSelect" class="pill-select" title="文件权限模式">
-            <option value="readonly">只读审查</option>
-            <option value="workspace_write">输出 Diff</option>
-          </select>
+          <div class="select-wrap" title="文件模式">
+            <select id="defaultModeSelect" class="pill-select" aria-label="模式">
+              <option value="readonly">只读</option>
+              <option value="workspace_write">输出 Diff</option>
+            </select>
+          </div>
 
-          <label class="override-pill" id="panelOverridePill" title="开启后，ChatGPT / Antigravity 传入的 effort/count/model 会被忽略，强制使用本面板选定的参数">
-            <input type="checkbox" id="panelOverrideCheck" />
+          <button class="toggle-pill" id="panelOverrideBtn" type="button" aria-pressed="true" title="开启后忽略宿主传入参数，强制使用本面板设置">
+            <span class="toggle-dot"></span>
             <span>面板控参</span>
-          </label>
+          </button>
         </div>
 
-        <div class="topbar-right">
-          <label class="follow-pill" title="收到来自 ChatGPT / Antigravity 的新任务时自动切换查看">
-            <input type="checkbox" id="autoFollowCheck" checked />
-            <span class="status-dot" id="sseDot"></span>
-            <span>自动跟随</span>
-          </label>
-          <button class="btn-ghost" id="toggleSettingsBtn" type="button">高级</button>
-          <button class="btn-ghost" id="openDebugBtn" type="button" title="从浏览器手动发一条调试任务">调试</button>
-          <button class="btn-icon-only" id="themeToggleBtn" type="button" title="切换浅色 / 深色模式" aria-label="切换主题">
-            <svg id="themeIconSun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-            <svg id="themeIconMoon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" hidden><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-          </button>
+        <div class="topbar-actions">
+          <button class="ghost-btn" id="toggleSettingsBtn" type="button">设置</button>
+          <button class="ghost-btn" id="openDebugBtn" type="button">调试</button>
         </div>
       </header>
 
-      <!-- Collapsible Advanced Settings Drawer -->
-      <section class="settings-drawer" id="settingsBar" hidden>
+      <!-- Collapsible Settings Panel -->
+      <section class="settings-panel" id="settingsBar" hidden>
         <div class="settings-inner">
-          <div class="settings-head">
-            <div>
-              <div class="settings-title">高级运行参数</div>
-              <div class="settings-desc">所有更改即时持久化并同步给 MCP（ChatGPT App / Antigravity），无需重启。</div>
-            </div>
-            <button class="btn-text" id="resetSettingsBtn" type="button">恢复默认</button>
-          </div>
           <div class="settings-grid">
-            <div class="setting-field">
-              <label for="defaultModelSelect">默认模型</label>
-              <select id="defaultModelSelect" class="control-input mono"></select>
-            </div>
-            <div class="setting-field">
-              <label for="maxEffortSelect">Effort 上限锁</label>
-              <select id="maxEffortSelect" class="control-input"></select>
-            </div>
-            <div class="setting-field">
-              <label for="maxConcurrencyInput">并发上限</label>
-              <input id="maxConcurrencyInput" class="control-input mono" type="number" min="1" max="8" />
-            </div>
-            <div class="setting-field">
-              <label for="jobTimeoutInput">总超时 (秒)</label>
-              <input id="jobTimeoutInput" class="control-input mono" type="number" min="10" max="3600" />
-            </div>
-            <div class="setting-field">
-              <label for="idleTimeoutInput">静默卡死 (秒)</label>
-              <input id="idleTimeoutInput" class="control-input mono" type="number" min="10" max="3600" />
-            </div>
-          </div>
-          <div class="settings-foot">
-            <label class="switch-label">
-              <input type="checkbox" id="structuredRepliesCheck" />
-              <span>要求主线程按角色分栏保留各子代理独立回复（强烈建议保持开启）</span>
+            <label class="field">
+              <span>模型</span>
+              <select id="defaultModelSelect" class="field-input"></select>
             </label>
+            <label class="field">
+              <span>Effort 上限</span>
+              <select id="maxEffortSelect" class="field-input"></select>
+            </label>
+            <label class="field">
+              <span>并发上限</span>
+              <input id="maxConcurrencyInput" class="field-input" type="number" min="1" max="8" />
+            </label>
+            <label class="field">
+              <span>总超时 (秒)</span>
+              <input id="jobTimeoutInput" class="field-input" type="number" min="10" max="3600" />
+            </label>
+            <label class="field">
+              <span>静默超时 (秒)</span>
+              <input id="idleTimeoutInput" class="field-input" type="number" min="10" max="3600" />
+            </label>
+          </div>
+
+          <div class="settings-bottom">
+            <label class="check-row">
+              <input type="checkbox" id="structuredRepliesCheck" />
+              <span>分栏保留各子代理回复</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="autoFollowCheck" checked />
+              <span>自动跟随新任务</span>
+            </label>
+            <button class="text-btn" id="resetSettingsBtn" type="button">恢复默认</button>
           </div>
         </div>
       </section>
 
-      <!-- Main Live Monitor Canvas -->
+      <!-- Scrollable Editorial Canvas -->
       <main class="canvas">
-        <!-- Waiting Empty State (when no jobs exist yet) -->
-        <section class="waiting-wrap" id="waitingView">
-          <div class="waiting-icon" aria-hidden="true">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-              <circle cx="12" cy="12" r="9"/>
-              <circle cx="12" cy="12" r="3" fill="currentColor"/>
-            </svg>
-          </div>
-          <h2>等待来自 ChatGPT / Antigravity 的任务</h2>
-          <p>在上方调好 Effort 与子代理数，直接到 ChatGPT App 或 Antigravity 里说话即可。任务到达后这里会自动跟随并展开每个子代理的独立回复。</p>
-          <div class="waiting-actions">
-            <button class="btn-primary-sm" id="waitingGuideBtn" type="button">复制传话提示词与接入配置</button>
-            <button class="btn-outline-sm" id="waitingDebugBtn" type="button">发一条手动调试任务</button>
+        <!-- Empty State -->
+        <section class="empty-canvas" id="waitingView">
+          <h2>等待任务</h2>
+          <p>在 ChatGPT 或 Antigravity 中提问，此处自动实时展示各子代理回复。</p>
+          <div class="empty-actions">
+            <button class="primary-btn" id="waitingGuideBtn" type="button">接入与提示词</button>
+            <button class="secondary-btn" id="waitingDebugBtn" type="button">手动调试</button>
           </div>
         </section>
 
-        <!-- Job Detail & Subagent Replies Monitor -->
-        <article class="inspector-wrap" id="inspectorView" hidden>
-          <header class="task-header">
-            <div class="task-header-top">
-              <div class="meta-pills">
-                <span class="status-pill" id="detailStatus"></span>
-                <span class="meta-tag" id="detailEffort"></span>
-                <span class="meta-tag" id="detailCount"></span>
-                <span class="meta-tag" id="detailModel"></span>
-                <span class="meta-tag" id="detailMode"></span>
-                <span class="meta-tag" id="detailSource"></span>
-                <span class="meta-tag mono" id="detailElapsed"></span>
-                <span class="meta-tag warn mono" id="detailIdle" hidden></span>
-              </div>
-              <div class="task-actions">
-                <button class="btn-danger-outline" id="cancelJobBtn" type="button" hidden>取消任务</button>
-                <button class="btn-outline-sm" id="copyFollowupBtn" type="button" hidden>复制 Follow-up ID</button>
+        <!-- Task View -->
+        <article class="doc-wrap" id="inspectorView" hidden>
+          <header class="doc-header">
+            <h1 class="doc-title" id="detailPrompt"></h1>
+            <div class="doc-meta-row">
+              <div class="doc-meta" id="detailMetaLine"></div>
+              <div class="doc-actions">
+                <button class="danger-btn" id="cancelJobBtn" type="button" hidden>取消</button>
+                <button class="secondary-btn" id="copyFollowupBtn" type="button" hidden>复制续接 ID</button>
               </div>
             </div>
-            <h2 class="task-prompt-title" id="detailPrompt"></h2>
-            <div class="task-meta-line" id="detailMeta"></div>
           </header>
 
-          <div class="error-banner" id="detailError" hidden></div>
+          <div class="error-callout" id="detailError" hidden></div>
 
-          <!-- Centerpiece: Subagent Individual Replies -->
-          <section class="section-block" id="subagentsCard">
-            <div class="section-head">
-              <div class="section-kicker">
-                各子代理独立回复 <span class="kicker-count" id="subagentsCountHint"></span>
-              </div>
+          <!-- Subagent Replies -->
+          <section class="doc-section" id="subagentsCard">
+            <div class="section-label">
+              <span>子代理回复</span>
+              <span class="section-count" id="subagentsCountHint"></span>
             </div>
-            <div class="subagents-grid" id="subagentsGrid">
-              <div class="empty-inline">等待云端主线程拉起子代理…</div>
+            <div class="agents-grid" id="subagentsGrid">
+              <div class="placeholder-text">正在拉起子代理…</div>
             </div>
           </section>
 
           <!-- Consolidated Summary -->
-          <section class="section-block" id="summaryCard" hidden>
-            <div class="section-head">
-              <div class="section-kicker">综合汇总（传回宿主）</div>
-              <div class="section-tools">
-                <button class="btn-text" id="toggleRawSummaryBtn" type="button">原文</button>
-                <button class="btn-text" id="copySummaryBtn" type="button">复制</button>
+          <section class="doc-section" id="summaryCard" hidden>
+            <div class="section-bar">
+              <div class="section-label">汇总</div>
+              <div class="section-actions">
+                <button class="text-btn" id="toggleRawSummaryBtn" type="button">原文</button>
+                <button class="text-btn" id="copySummaryBtn" type="button">复制</button>
               </div>
             </div>
-            <div class="summary-surface markdown-body" id="summaryBody"></div>
+            <div class="summary-card markdown-body" id="summaryBody"></div>
           </section>
 
-          <!-- Live Coordinator Timeline -->
-          <section class="section-block" id="progressCard" hidden>
-            <div class="section-kicker">主线程编排进度</div>
+          <!-- Live Progress -->
+          <section class="doc-section" id="progressCard" hidden>
+            <div class="section-label">进度</div>
             <ol class="timeline" id="progressList"></ol>
           </section>
 
           <!-- Unified Diffs -->
-          <section class="section-block" id="diffsCard" hidden>
-            <div class="section-head">
-              <div class="section-kicker">代码改动（Unified Diff）</div>
-              <div class="section-tools">
-                <code class="cli-cmd" id="cliApplyHint"></code>
-                <button class="btn-text" id="copyApplyCmdBtn" type="button">复制 apply</button>
-              </div>
+          <section class="doc-section" id="diffsCard" hidden>
+            <div class="section-bar">
+              <div class="section-label">代码改动</div>
+              <button class="text-btn" id="copyApplyCmdBtn" type="button">复制 apply 命令</button>
             </div>
             <div id="diffsContainer"></div>
           </section>
@@ -229,85 +194,70 @@
     </div>
   </div>
 
-  <!-- Modal: Relay Prompts & Antigravity / ChatGPT Integration -->
+  <!-- Modal: Setup & Relay Prompt -->
   <div class="modal-backdrop" id="guideModal" hidden>
-    <div class="modal-card modal-lg" role="dialog" aria-modal="true" aria-labelledby="guideModalTitle">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="guideModalTitle">
       <div class="modal-head">
-        <div>
-          <h3 id="guideModalTitle">接入配置与「只传话」提示词</h3>
-          <p class="modal-sub">让 ChatGPT App / Antigravity 只负责传话，编排交由子代理，参数由本面板实时接管。</p>
-        </div>
-        <button class="btn-icon-only" id="closeGuideBtn" type="button" aria-label="关闭">✕</button>
+        <h3 id="guideModalTitle">接入与传话提示词</h3>
+        <button class="close-btn" id="closeGuideBtn" type="button" aria-label="关闭">✕</button>
       </div>
-      <div class="modal-tabs" id="guideTabs">
-        <button class="tab-btn active" data-tab="prompt" type="button">只传话提示词</button>
-        <button class="tab-btn" data-tab="antigravity" type="button">Antigravity 接入</button>
-        <button class="tab-btn" data-tab="chatgpt" type="button">ChatGPT App 接入</button>
+      <div class="tabs" id="guideTabs">
+        <button class="tab active" data-tab="prompt" type="button">传话提示词</button>
+        <button class="tab" data-tab="antigravity" type="button">Antigravity</button>
+        <button class="tab" data-tab="chatgpt" type="button">ChatGPT App</button>
       </div>
       <div class="modal-body">
         <div class="tab-panel" id="tab-prompt">
-          <div class="code-box-head">
-            <span>粘贴到 ChatGPT 自定义指令 / GPTs / Project 或 Antigravity Rule 中</span>
-            <button class="btn-primary-sm" data-copy-target="relayPromptCode" type="button">一键复制</button>
+          <div class="copy-row">
+            <button class="primary-btn" data-copy-target="relayPromptCode" type="button">复制提示词</button>
           </div>
-          <pre class="code-pre"><code id="relayPromptCode"></code></pre>
+          <pre class="code-block"><code id="relayPromptCode"></code></pre>
         </div>
         <div class="tab-panel" id="tab-antigravity" hidden>
-          <div class="code-box-head">
-            <span>在 Antigravity 的 MCP Servers 配置中加入以下本机直连项（零延迟、无需隧道）</span>
-            <button class="btn-primary-sm" data-copy-target="agMcpCode" type="button">一键复制</button>
+          <div class="copy-row">
+            <button class="primary-btn" data-copy-target="agMcpCode" type="button">复制配置</button>
           </div>
-          <pre class="code-pre"><code id="agMcpCode"></code></pre>
+          <pre class="code-block"><code id="agMcpCode"></code></pre>
         </div>
         <div class="tab-panel" id="tab-chatgpt" hidden>
-          <div class="code-box-head">
-            <span>在 ChatGPT 官方 App → 设置 → 连接器 → 新增自定义连接器</span>
-            <button class="btn-primary-sm" data-copy-target="chatgptSetupCode" type="button">一键复制</button>
+          <div class="copy-row">
+            <button class="primary-btn" data-copy-target="chatgptSetupCode" type="button">复制步骤</button>
           </div>
-          <pre class="code-pre"><code id="chatgptSetupCode"></code></pre>
+          <pre class="code-block"><code id="chatgptSetupCode"></code></pre>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- Modal: Manual Debug Task Submission (Secondary) -->
+  <!-- Modal: Manual Debug -->
   <div class="modal-backdrop" id="debugModal" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="debugModalTitle">
       <div class="modal-head">
-        <div>
-          <h3 id="debugModalTitle">手动调试任务</h3>
-          <p class="modal-sub">仅用于本地快速测试链路；日常请直接从 ChatGPT / Antigravity 发起。</p>
-        </div>
-        <button class="btn-icon-only" id="closeDebugBtn" type="button" aria-label="关闭">✕</button>
+        <h3 id="debugModalTitle">手动调试</h3>
+        <button class="close-btn" id="closeDebugBtn" type="button" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body">
-        <div class="followup-chip" id="followupBanner" hidden>
-          <span>续接会话 <code id="followupValue"></code></span>
-          <button class="chip-close" id="clearFollowupBtn" type="button">×</button>
-        </div>
-        <form id="submitForm" class="prompt-box">
-          <textarea id="taskPrompt" rows="4" placeholder="输入调试提示词…（支持拖拽文本文件，Cmd/Ctrl + Enter 提交）"></textarea>
+        <form id="submitForm" class="debug-form">
+          <textarea id="taskPrompt" rows="4" placeholder="输入测试内容（Cmd/Ctrl + Enter 发送）"></textarea>
           <div class="attached-files" id="filePills" hidden></div>
-          <div class="prompt-toolbar">
-            <div class="toolbar-controls">
-              <label class="tool-chip" for="fileInput">
-                <span id="fileStats">附件</span>
-              </label>
+          <div class="debug-bar">
+            <div class="debug-controls">
+              <label class="secondary-btn file-btn" for="fileInput" id="fileStats">附件</label>
               <input id="fileInput" type="file" multiple hidden />
-              <select id="taskEffort" class="tool-select"></select>
-              <select id="taskCount" class="tool-select">
-                <option value="1">1 子代理</option>
-                <option value="2">2 子代理</option>
-                <option value="3">3 子代理</option>
-                <option value="4">4 子代理</option>
+              <select id="taskEffort" class="pill-select"></select>
+              <select id="taskCount" class="pill-select">
+                <option value="1">1 代理</option>
+                <option value="2">2 代理</option>
+                <option value="3">3 代理</option>
+                <option value="4">4 代理</option>
               </select>
-              <select id="taskMode" class="tool-select">
+              <select id="taskMode" class="pill-select">
                 <option value="readonly">只读</option>
                 <option value="workspace_write">输出 Diff</option>
               </select>
-              <select id="taskModel" class="tool-select"></select>
+              <select id="taskModel" class="pill-select"></select>
             </div>
-            <button class="btn-submit" id="submitBtn" type="submit">发送测试</button>
+            <button class="primary-btn" id="submitBtn" type="submit">发送</button>
           </div>
         </form>
       </div>
