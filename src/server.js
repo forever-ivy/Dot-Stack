@@ -17,19 +17,32 @@ function createDotStack(overrides = {}) {
   const jobRunner = new JobRunner({ bridgeClient, jobStore, settingsStore })
   const handleMcp = createMcpHandler({ jobRunner, jobStore, settingsStore })
 
-  // MCP HTTP Server: strictly serves POST /mcp only (safe for Tailscale Funnel exposure surface)
+  // MCP HTTP Server: strictly serves /mcp only (safe for Tailscale Funnel exposure surface)
   const mcpServer = http.createServer(async (req, res) => {
     const pathname = (req.url || '/').split('?')[0]
     if (pathname !== '/mcp') {
       res.writeHead(404, { 'Content-Type': 'application/json' })
       return res.end('{"error":"not found"}')
     }
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'POST, GET, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version',
+      })
+      return res.end()
+    }
+    if (req.method === 'DELETE') {
+      res.writeHead(204)
+      return res.end()
+    }
     if (req.method === 'GET') {
-      res.writeHead(405, { 'Allow': 'POST' })
+      console.log(`[dot-stack] mcp ${req.method} ${pathname} -> 405`)
+      res.writeHead(405, { 'Allow': 'POST, DELETE, OPTIONS' })
       return res.end()
     }
     if (req.method !== 'POST') {
-      res.writeHead(405, { 'Allow': 'POST' })
+      res.writeHead(405, { 'Allow': 'POST, DELETE, OPTIONS' })
       return res.end()
     }
 
@@ -59,18 +72,24 @@ function createDotStack(overrides = {}) {
       return res.end('{"error":"bad json"}')
     }
 
+    const rpcMethod = Array.isArray(msg) ? `batch(${msg.length})` : (msg?.method || 'unknown')
+    const toolName = msg?.method === 'tools/call' ? `:${msg?.params?.name || ''}` : ''
+
     try {
       const out = await handleMcp(msg)
       if (!out) {
+        console.log(`[dot-stack] mcp POST /mcp ${rpcMethod} -> 202`)
         res.writeHead(202)
         return res.end()
       }
+      console.log(`[dot-stack] mcp POST /mcp ${rpcMethod}${toolName} -> 200`)
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
       })
       res.end(JSON.stringify(out))
     } catch (err) {
+      console.error(`[dot-stack] mcp POST /mcp ${rpcMethod}${toolName} -> 500: ${err.message}`)
       res.writeHead(500, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({
         jsonrpc: '2.0',

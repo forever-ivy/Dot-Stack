@@ -3,7 +3,7 @@
 const { VALID_EFFORTS, VALID_MODES } = require('./config')
 const pkg = require('../package.json')
 
-const SUPPORTED_PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26']
+const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-11-25', '2025-03-26']
 
 function textResult(obj, { isError = false } = {}) {
   return {
@@ -76,7 +76,7 @@ function buildToolDefinitions(settingsStore) {
         properties: {
           job_id: { type: 'string' },
           wait_seconds: {
-            type: 'number',
+            type: 'integer',
             minimum: 0,
             maximum: 25,
             default: 0,
@@ -121,8 +121,9 @@ function buildToolDefinitions(settingsStore) {
         properties: {
           default_effort: { type: 'string', enum: VALID_EFFORTS },
           max_effort: {
-            type: ['string', 'null'],
-            description: 'Optional effort ceiling (e.g. "high") to prevent accidental quota burn; pass null or "none" to remove cap.',
+            type: 'string',
+            enum: ['none', ...VALID_EFFORTS],
+            description: 'Optional effort ceiling (e.g. "high") to prevent accidental quota burn; pass "none" to remove cap.',
           },
           default_count: { type: 'integer', minimum: 1, maximum: 4 },
           default_model: { type: 'string' },
@@ -173,6 +174,14 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore }) {
 
     if (method === 'tools/list') {
       return { jsonrpc: '2.0', id, result: { tools: buildToolDefinitions(settingsStore) } }
+    }
+
+    if (method === 'resources/list') {
+      return { jsonrpc: '2.0', id, result: { resources: [] } }
+    }
+
+    if (method === 'prompts/list') {
+      return { jsonrpc: '2.0', id, result: { prompts: [] } }
     }
 
     if (method === 'tools/call') {
