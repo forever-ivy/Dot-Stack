@@ -144,13 +144,6 @@ function renderHeader() {
   const concText = `${running}/${maxC}`
   $('concurrencyBadge').textContent = concText
   $('paneConc').textContent = concText
-
-  const cred = state.sys.credentials
-  const tips = [`Bridge :${state.sys.bridge_port}`, `MCP :${state.sys.mcp_port}`]
-  if (cred?.available) tips.push(cred.expired ? 'Token 已过期' : `Token 剩 ${cred.days_left} 天`)
-  const tipStr = tips.join(' · ')
-  $('sidebarHealth').title = tipStr
-  $('paneBridgeDot').title = (ok ? '在线 · ' : '离线 · ') + tipStr
 }
 
 function renderControls() {
@@ -371,7 +364,6 @@ function renderInspector() {
     parts.push(`<span id="detailIdle">静默 ${job.last_event_seconds_ago}s</span>`)
   }
   $('detailMetaLine').innerHTML = parts.join('<span>·</span>')
-  $('detailMetaLine').title = `${job.model || ''} · ${job.job_id}`
 
   $('cancelJobBtn').hidden = job.status !== 'running'
   $('copyFollowupBtn').hidden = !job.followup

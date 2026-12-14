@@ -44,7 +44,7 @@
         <div class="empty-sidebar">暂无任务</div>
       </div>
 
-      <div class="sidebar-footer" id="sidebarHealth" title="">
+      <div class="sidebar-footer" id="sidebarHealth">
         <span class="dot" id="bridgeDot"></span>
         <span id="bridgeBadge">连接中</span>
         <span class="footer-right" id="concurrencyBadge">0/2</span>
@@ -60,7 +60,7 @@
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
           </button>
           <span class="pane-title">Dot-Stack</span>
-          <span class="dot" id="paneBridgeDot" title=""></span>
+          <span class="dot" id="paneBridgeDot"></span>
           <span class="pane-conc" id="paneConc">0/2</span>
         </div>
         <div class="pane-actions">
@@ -73,9 +73,9 @@
       <!-- Clean Parameter Control Bar -->
       <header class="topbar">
         <div class="controls-row">
-          <select id="defaultEffortSelect" class="pill-select" aria-label="Effort" title="全局 Effort"></select>
+          <select id="defaultEffortSelect" class="pill-select" aria-label="Effort"></select>
 
-          <select id="defaultCountSelect" class="pill-select" aria-label="子代理数" title="并行子代理数（默认自动判断）">
+          <select id="defaultCountSelect" class="pill-select" aria-label="子代理数">
             <option value="auto">自动代理</option>
             <option value="1">1 代理</option>
             <option value="2">2 代理</option>
@@ -83,7 +83,7 @@
             <option value="4">4 代理</option>
           </select>
 
-          <select id="defaultModeSelect" class="pill-select" aria-label="模式" title="文件模式（默认 Diff，无文件自动只读）">
+          <select id="defaultModeSelect" class="pill-select" aria-label="模式">
             <option value="workspace_write">Diff</option>
             <option value="readonly">只读</option>
             <option value="auto">自动</option>
