@@ -1,7 +1,7 @@
 'use strict'
 
 const fs = require('node:fs')
-const { VALID_EFFORTS, VALID_MODES, atomicWriteJson } = require('./config')
+const { VALID_EFFORTS, VALID_SETTING_MODES, atomicWriteJson } = require('./config')
 
 class SettingsStore {
   constructor(filePath, defaults) {
@@ -41,11 +41,15 @@ class SettingsStore {
       }
     }
     if (patch.default_count !== undefined) {
-      const c = Number(patch.default_count)
-      if (!Number.isInteger(c) || c < 1 || c > 4) {
-        throw new Error('default_count must be an integer between 1 and 4')
+      if (patch.default_count === 'auto' || patch.default_count === null || patch.default_count === '') {
+        next.default_count = 'auto'
+      } else {
+        const c = Number(patch.default_count)
+        if (!Number.isInteger(c) || c < 1 || c > 4) {
+          throw new Error('default_count must be "auto" or an integer between 1 and 4')
+        }
+        next.default_count = c
       }
-      next.default_count = c
     }
     if (patch.default_model !== undefined) {
       if (typeof patch.default_model !== 'string' || !/^gpt-\d[\w.-]*$/.test(patch.default_model.trim())) {
@@ -54,8 +58,8 @@ class SettingsStore {
       next.default_model = patch.default_model.trim()
     }
     if (patch.default_mode !== undefined) {
-      if (!VALID_MODES.includes(patch.default_mode)) {
-        throw new Error(`default_mode must be one of: ${VALID_MODES.join(', ')}`)
+      if (!VALID_SETTING_MODES.includes(patch.default_mode)) {
+        throw new Error(`default_mode must be one of: ${VALID_SETTING_MODES.join(', ')}`)
       }
       next.default_mode = patch.default_mode
     }
@@ -91,6 +95,12 @@ class SettingsStore {
         throw new Error('panel_override must be a boolean')
       }
       next.panel_override = patch.panel_override
+    }
+    if (patch.auto_match_session !== undefined) {
+      if (typeof patch.auto_match_session !== 'boolean') {
+        throw new Error('auto_match_session must be a boolean')
+      }
+      next.auto_match_session = patch.auto_match_session
     }
     return next
   }

@@ -1,6 +1,6 @@
 'use strict'
 
-const { VALID_EFFORTS, VALID_MODES } = require('./config')
+const { VALID_EFFORTS, VALID_MODES, VALID_SETTING_MODES } = require('./config')
 const pkg = require('../package.json')
 
 const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-11-25', '2025-03-26']
@@ -15,30 +15,45 @@ function textResult(obj, { isError = false } = {}) {
 function buildToolDefinitions(settingsStore) {
   const s = settingsStore.get()
   const capHint = s.max_effort ? ` (capped at "${s.max_effort}")` : ''
+  const countDesc = s.default_count === 'auto' ? 'auto (inferred from prompt or caller count)' : String(s.default_count)
   const panelHint = s.panel_override
-    ? ` Panel Override is ON: effort ("${s.default_effort}"), count (${s.default_count}), and model ("${s.default_model}") are controlled by the user's local Dot-Stack panel — pass only prompt (and optional files/followup).`
+    ? ` Effort ("${s.default_effort}") and model ("${s.default_model}") are controlled by the user's local panel; subagent count is ${countDesc}. Submit ONE call with count=1..4 instead of multiple parallel calls with the same followup.`
     : ` Respect user-specified effort; if omitted, uses runtime default ("${s.default_effort}")${capHint}.`
   return [
     {
       name: 'dot_delegate_async',
-      description: `Submit a task to ChatGPT Dot with parallel cloud subagents. Returns immediately with job_id; poll with dot_job (use wait_seconds=20 to avoid rapid polling). Supports multi-turn continuation via followup.${panelHint}`,
+      description: `Submit a task to ChatGPT Dot with 1–4 parallel cloud subagents. Returns immediately with job_id; poll with dot_job (wait_seconds=20). Supports automatic original-conversation matching via session/files or explicit followup.${panelHint}`,
       inputSchema: {
         type: 'object',
         required: ['prompt'],
         additionalProperties: false,
         properties: {
           prompt: { type: 'string', minLength: 1, maxLength: 32000 },
-          count: { type: 'integer', minimum: 1, maximum: 4, default: s.default_count },
+          count: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 4,
+            description: 'Number of parallel subagents (1–4). Set according to user request or task complexity when panel count is auto.',
+          },
           model: { type: 'string', default: s.default_model },
           effort: {
             type: 'string',
             enum: VALID_EFFORTS,
-            description: `Reasoning effort level. Omit to use current runtime default (${s.default_effort}).`,
+            description: `Reasoning effort level. Omit to use panel effort (${s.default_effort}).`,
           },
-          mode: { type: 'string', enum: VALID_MODES, default: s.default_mode },
+          mode: { type: 'string', enum: VALID_MODES },
+          session: {
+            type: 'string',
+            description: 'Optional short conversation/project identifier so Dot-Stack automatically routes follow-ups to the right original conversation.',
+          },
+          new_session: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true to start a brand-new conversation instead of auto-continuing a matching prior session.',
+          },
           followup: {
             type: 'string',
-            description: 'Optional dot_<uuid> followup id from a completed job to continue the same cloud session.',
+            description: 'Optional dot_<uuid> followup id (or "auto") to continue a previous cloud session.',
           },
           include_full_content: {
             type: 'boolean',
@@ -125,16 +140,24 @@ function buildToolDefinitions(settingsStore) {
             enum: ['none', ...VALID_EFFORTS],
             description: 'Optional effort ceiling (e.g. "high") to prevent accidental quota burn; pass "none" to remove cap.',
           },
-          default_count: { type: 'integer', minimum: 1, maximum: 4 },
+          default_count: {
+            type: 'string',
+            enum: ['auto', '1', '2', '3', '4'],
+            description: '"auto" (infer per task) or fixed "1"–"4".',
+          },
           default_model: { type: 'string' },
-          default_mode: { type: 'string', enum: VALID_MODES },
+          default_mode: { type: 'string', enum: VALID_SETTING_MODES },
           max_concurrency: { type: 'integer', minimum: 1, maximum: 8 },
           job_timeout_ms: { type: 'integer', minimum: 5000, maximum: 3600000 },
           idle_timeout_ms: { type: 'integer', minimum: 5000, maximum: 3600000 },
           structured_subagent_replies: { type: 'boolean' },
           panel_override: {
             type: 'boolean',
-            description: 'When true, MCP calls use panel default_effort, default_count, default_model, and default_mode instead of host-chosen values.',
+            description: 'When true, MCP calls enforce panel effort/model (and count/mode if not set to "auto").',
+          },
+          auto_match_session: {
+            type: 'boolean',
+            description: 'Automatically match and continue the right original conversation based on session tag, attached files, or continuation cues.',
           },
           reset: { type: 'boolean', description: 'Set true to restore default settings.' },
         },
@@ -205,6 +228,8 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore }) {
               count: formatted.count,
               model: formatted.model,
               mode: formatted.mode,
+              parent_followup: formatted.parent_followup,
+              matched_session_reason: formatted.matched_session_reason,
               hint: 'Call dot_job with job_id and wait_seconds=20 to wait cleanly for completion and receive subagent_replies + summary.',
             }),
           }

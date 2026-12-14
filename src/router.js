@@ -1,0 +1,217 @@
+'use strict'
+
+const CN_NUM = { '一': 1, '二': 2, '两': 2, '三': 3, '四': 4 }
+
+const EDIT_INTENT_RE = /(修改|改动|改一下|修复|修一下|重构|重写|实现|加上|新增|删除|替换|补齐|优化代码|write|edit|modify|fix|refactor|implement|patch|update\s+the\s+code)/i
+const REVIEW_INTENT_RE = /(审查|评估|评价|检查|看看|还有问题吗|分析|对比|总结|review|audit|evaluate|check|analyze|inspect|compare|summarize)/i
+const CONTINUE_CUE_RE = /(继续|接着|上次|刚才|前面|之前|目前还有|还有问题吗|再看|追问|顺着|沿用|follow\s*-?\s*up|previous|earlier|continue|still\s+any|again)/i
+const GENERIC_FILES = new Set(['readme.md', 'package.json', 'index.js', 'index.ts', 'main.py', 'app.js', 'notes.txt'])
+
+function inferSubagentCount(prompt, callerCount) {
+  const text = String(prompt || '')
+
+  // 1) Explicit count request in user prompt (e.g. "开两个子代理", "派 3 个子代理", "4 subagents")
+  const explicit = text.match(/(?:开|派|用|启|启动|拉起|分|让|拆成|拆为|使用|run|spawn|use|start)?\s*([1-4一二两三四])\s*(?:个|路|位|名)?\s*(?:子代理|子\s*agent|代理|sub-?agents?|agents?|角色|视角|分支)/i)
+  if (explicit) {
+    const raw = explicit[1]
+    const n = CN_NUM[raw] || Number(raw)
+    if (n >= 1 && n <= 4) return n
+  }
+
+  // 2) Caller explicitly specified a valid integer count (1..4)
+  if (callerCount !== undefined && callerCount !== null) {
+    const c = Number(callerCount)
+    if (Number.isInteger(c) && c >= 1 && c <= 4) return c
+  }
+
+  // 3) Detect numbered sub-tasks (e.g. "1: ... 2: ..." or "1. ... 2. ...")
+  const numbered = new Set()
+  for (const m of text.matchAll(/(?:^|[\s，,。；;])([1-4])\s*[:：.、)）]\s*\S/g)) {
+    numbered.add(Number(m[1]))
+  }
+  if (numbered.size >= 2) {
+    return Math.min(4, Math.max(2, numbered.size))
+  }
+
+  return 2
+}
+
+function inferTaskMode(prompt, files, callerMode) {
+  if (!Array.isArray(files) || files.length === 0) return 'readonly'
+  const text = String(prompt || '')
+  const asksEdit = EDIT_INTENT_RE.test(text)
+  const asksReview = REVIEW_INTENT_RE.test(text)
+
+  if (callerMode === 'readonly' || callerMode === 'workspace_write') {
+    // If prompt is clearly pure review/evaluation and does not ask to modify files, prefer readonly
+    if (callerMode === 'workspace_write' && asksReview && !asksEdit) {
+      return 'readonly'
+    }
+    return callerMode
+  }
+
+  if (asksEdit && !asksReview) return 'workspace_write'
+  if (asksEdit && /(改代码|输出\s*diff|直接改|帮我改|修掉|修改文件|patch)/i.test(text)) return 'workspace_write'
+  return 'readonly'
+}
+
+function tokenizeTopic(text) {
+  const tokens = new Set()
+  const str = String(text || '').toLowerCase()
+  // Extract English words / filenames (>= 3 chars)
+  for (const m of str.matchAll(/[a-z0-9_.-]{3,}/g)) {
+    tokens.add(m[0])
+  }
+  // Extract Chinese 2-char bigrams for lightweight similarity without external NLP libs
+  const zhChunks = str.match(/[\u4e00-\u9fa5]{2,}/g) || []
+  for (const chunk of zhChunks) {
+    for (let i = 0; i < chunk.length - 1; i++) {
+      tokens.add(chunk.slice(i, i + 2))
+    }
+  }
+  return tokens
+}
+
+function jaccardSimilarity(setA, setB) {
+  if (!setA.size || !setB.size) return 0
+  let inter = 0
+  for (const item of setA) {
+    if (setB.has(item)) inter++
+  }
+  const union = setA.size + setB.size - inter
+  return union === 0 ? 0 : inter / union
+}
+
+function findMatchingConversation({ prompt, files = [], model, session, jobs = [] }) {
+  const now = Date.now()
+  const maxAgeMs = 24 * 3600 * 1000
+  const candidates = jobs
+    .filter(j => {
+      if (!j || j.status !== 'done') return false
+      const fu = j.result?.followup
+      if (!fu || !String(fu).startsWith('dot_')) return false
+      if (model && j.args?.model && j.args.model !== model) return false
+      const ts = Date.parse(j.finishedAt || j.createdAt || '') || 0
+      return ts > 0 && (now - ts) <= maxAgeMs
+    })
+    .sort((a, b) => (Date.parse(b.finishedAt || b.createdAt || '') || 0) - (Date.parse(a.finishedAt || a.createdAt || '') || 0))
+
+  if (candidates.length === 0) return null
+
+  // 1) Explicit session tag match
+  if (session && typeof session === 'string' && session.trim()) {
+    const target = session.trim().toLowerCase()
+    const match = candidates.find(j => String(j.args?.session || '').trim().toLowerCase() === target)
+    if (match) {
+      return { followup: match.result.followup, job: match, reason: `session:${session.trim()}` }
+    }
+  }
+
+  // 2) Attached files fingerprint overlap (strongest signal for coding/project threads)
+  const curFiles = new Set(files.map(f => String(f?.name || '').toLowerCase()).filter(Boolean))
+  if (curFiles.size > 0) {
+    let best = null
+    let bestScore = 0
+    for (const j of candidates) {
+      const prevFiles = new Set((j.args?.filesMeta || []).map(f => String(f?.name || '').toLowerCase()).filter(Boolean))
+      if (prevFiles.size === 0) continue
+      let shared = 0
+      let sharedSpecific = 0
+      for (const name of curFiles) {
+        if (prevFiles.has(name)) {
+          shared++
+          if (!GENERIC_FILES.has(name)) sharedSpecific++
+        }
+      }
+      const jaccard = jaccardSimilarity(curFiles, prevFiles)
+      if ((sharedSpecific >= 1 && jaccard >= 0.35) || shared >= 2 || jaccard >= 0.5) {
+        if (jaccard > bestScore) {
+          bestScore = jaccard
+          best = { followup: j.result.followup, job: j, reason: `files(${shared}/${curFiles.size})` }
+        }
+      }
+    }
+    if (best) return best
+  }
+
+  // 3) Continuation phrasing + topic similarity (or recent within 20 minutes)
+  if (CONTINUE_CUE_RE.test(String(prompt || ''))) {
+    const curTokens = tokenizeTopic(prompt)
+    let best = null
+    let bestSim = 0
+    for (const j of candidates) {
+      const prevText = `${j.prompt || j.promptHead || ''} ${(j.result?.consolidated_summary || j.result?.summary || '').slice(0, 600)}`
+      const sim = jaccardSimilarity(curTokens, tokenizeTopic(prevText))
+      if (sim >= 0.12 && sim > bestSim) {
+        bestSim = sim
+        best = { followup: j.result.followup, job: j, reason: `topic(${Math.round(sim * 100)}%)` }
+      }
+    }
+    if (best) return best
+
+    // Fallback for explicit continuation cue: latest completed job within 20 minutes
+    const latest = candidates[0]
+    const latestAge = now - (Date.parse(latest.finishedAt || latest.createdAt || '') || 0)
+    if (latestAge <= 20 * 60 * 1000) {
+      return { followup: latest.result.followup, job: latest, reason: 'recent_continuation' }
+    }
+  }
+
+  return null
+}
+
+function advanceStaleFollowup(requestedFollowup, jobs = []) {
+  if (!requestedFollowup || !String(requestedFollowup).startsWith('dot_')) {
+    return { followup: requestedFollowup, advancedFrom: null }
+  }
+  // Walk forward if a completed job already consumed requestedFollowup and produced a newer followup
+  let current = requestedFollowup
+  const visited = new Set([current])
+  for (let hop = 0; hop < 10; hop++) {
+    const child = jobs
+      .filter(j => j && j.status === 'done' && j.args?.followup === current && j.result?.followup)
+      .sort((a, b) => (Date.parse(b.finishedAt || b.createdAt || '') || 0) - (Date.parse(a.finishedAt || a.createdAt || '') || 0))[0]
+    if (!child || visited.has(child.result.followup)) break
+    current = child.result.followup
+    visited.add(current)
+  }
+  return {
+    followup: current,
+    advancedFrom: current !== requestedFollowup ? requestedFollowup : null,
+  }
+}
+
+function buildLocalHistoryRecap(followupId, jobs = []) {
+  if (!followupId) return ''
+  // Collect up to 3 turns along the chain ending at followupId
+  const turns = []
+  let target = followupId
+  const seen = new Set()
+  for (let i = 0; i < 3 && target && !seen.has(target); i++) {
+    seen.add(target)
+    const job = jobs.find(j => j && (j.result?.followup === target || j.args?.followup === target) && j.status === 'done')
+    if (!job) break
+    turns.unshift({
+      task: String(job.prompt || job.promptHead || '').slice(0, 1200),
+      summary: String(job.result?.consolidated_summary || job.result?.summary || '').slice(0, 1800),
+    })
+    target = job.args?.followup || null
+  }
+  if (turns.length === 0) return ''
+
+  const lines = ['[Continued Context from Previous Dot Turn]']
+  turns.forEach((t, idx) => {
+    lines.push(`Turn ${idx + 1} Request: ${t.task}`)
+    lines.push(`Turn ${idx + 1} Summary: ${t.summary}`)
+  })
+  lines.push('[Current Request]')
+  return lines.join('\n') + '\n'
+}
+
+module.exports = {
+  inferSubagentCount,
+  inferTaskMode,
+  findMatchingConversation,
+  advanceStaleFollowup,
+  buildLocalHistoryRecap,
+}

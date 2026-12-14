@@ -104,10 +104,10 @@ function populateGuideSnippets() {
     '你是一个纯粹的「中转传话助手」，严禁自己直接回答用户的编码、架构、审查或分析问题。',
     '',
     '收到用户的任何正式任务后，严格按以下流程执行：',
-    '1. 立刻调用 MCP 工具 `dot_delegate_async`，将用户的完整原始需求（不要压缩或擅自改写）放入 `prompt`。如果本机有相关代码文件，一并放入 `files`；如果是追问上一轮，带上上一轮返回的 `followup`。',
-    '2. 不要自行猜测或覆盖 `effort`、`count`、`model`（这些参数由用户的 Dot-Stack 本地控制面板统一接管）。',
-    '3. 拿到 `job_id` 后，立刻调用 `dot_job` 并传入 `wait_seconds: 20` 等待完成；若仍为 `running`，继续调用 `dot_job(wait_seconds: 20)` 直到 `done` / `error` / `cancelled`。',
-    '4. 任务完成后，直接忠实呈现 `result.subagent_replies`（各子代理独立结论）与 `result.consolidated_summary`（综合汇总），不要删减关键细节，并在末尾附上 `followup` ID 以便下一轮续接。',
+    '1. 只调用 **1 次** `dot_delegate_async`（切勿对同一问题并发调用多次或复用同一个 `followup`）：将用户的完整原始需求原样放入 `prompt`，按用户要求或任务维度设置 `count`（1–4），并给当前对话传一个简短稳定的 `session` 名称（如项目名/主题名）以便自动续接原对话；如有相关文本文件，一并放入 `files`。',
+    '2. 不要自行覆盖 `effort` 与 `model`（由用户的 Dot-Stack 本地控制面板接管）。',
+    '3. 拿到 `job_id` 后，调用 `dot_job(job_id, wait_seconds: 20)` 等待完成；若仍为 `running`，继续调用直到 `done` / `error` / `cancelled`。',
+    '4. 完成后忠实呈现 `result.subagent_replies`（各子代理独立结论）、`result.consolidated_summary`（汇总）与 `diffs`（如有代码改动），并在末尾附上 `followup` ID。',
     '5. 仅当用户明确说“取消任务”或“修改配置”时，才调用 `dot_cancel` 或 `dot_config`。',
   ].join('\n')
 
@@ -183,6 +183,7 @@ function renderControls() {
   $('jobTimeoutInput').value = String(Math.round(s.job_timeout_ms / 1000))
   $('idleTimeoutInput').value = String(Math.round(s.idle_timeout_ms / 1000))
   $('structuredRepliesCheck').checked = Boolean(s.structured_subagent_replies)
+  $('autoMatchSessionCheck').checked = Boolean(s.auto_match_session)
 
   // Debug modal
   const taskEffort = $('taskEffort')
@@ -191,8 +192,8 @@ function renderControls() {
   const taskModel = $('taskModel')
   taskModel.innerHTML = models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('')
   taskModel.value = s.default_model
-  $('taskCount').value = String(s.default_count)
-  $('taskMode').value = s.default_mode
+  $('taskCount').value = s.default_count === 'auto' ? '2' : String(s.default_count)
+  $('taskMode').value = s.default_mode === 'auto' ? 'readonly' : s.default_mode
 }
 
 async function patchSettings(patch) {
@@ -364,8 +365,12 @@ function renderInspector() {
     `<span class="dot ${escapeHtml(job.status)}"></span><span>${escapeHtml(statusText)}</span>`,
     `<span>${escapeHtml(job.effort || '-')}</span>`,
     `<span>${job.count || '-'} 代理</span>`,
+    `<span>${job.mode === 'workspace_write' ? 'Diff' : '只读'}</span>`,
     `<span id="detailElapsed">${job.elapsed_seconds}s</span>`,
   ]
+  if (job.matched_session_reason || job.parent_followup) {
+    parts.push('<span>已续接原对话</span>')
+  }
   if (job.status === 'running' && job.last_event_seconds_ago > 5) {
     parts.push(`<span id="detailIdle">静默 ${job.last_event_seconds_ago}s</span>`)
   }
@@ -530,7 +535,7 @@ function bindEvents() {
   $('paneSettingsBtn').addEventListener('click', toggleSettings)
 
   $('defaultEffortSelect').addEventListener('change', e => patchSettings({ default_effort: e.target.value }))
-  $('defaultCountSelect').addEventListener('change', e => patchSettings({ default_count: Number(e.target.value) }))
+  $('defaultCountSelect').addEventListener('change', e => patchSettings({ default_count: e.target.value === 'auto' ? 'auto' : Number(e.target.value) }))
   $('defaultModeSelect').addEventListener('change', e => patchSettings({ default_mode: e.target.value }))
   $('panelOverrideBtn').addEventListener('click', () => {
     patchSettings({ panel_override: !state.settings?.panel_override })
@@ -542,6 +547,7 @@ function bindEvents() {
   $('jobTimeoutInput').addEventListener('change', e => patchSettings({ job_timeout_ms: Number(e.target.value) * 1000 }))
   $('idleTimeoutInput').addEventListener('change', e => patchSettings({ idle_timeout_ms: Number(e.target.value) * 1000 }))
   $('structuredRepliesCheck').addEventListener('change', e => patchSettings({ structured_subagent_replies: e.target.checked }))
+  $('autoMatchSessionCheck').addEventListener('change', e => patchSettings({ auto_match_session: e.target.checked }))
   $('autoFollowCheck').addEventListener('change', e => { state.autoFollow = e.target.checked })
   $('resetSettingsBtn').addEventListener('click', () => patchSettings({ reset: true }))
 

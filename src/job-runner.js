@@ -5,6 +5,13 @@ const { randomUUID } = require('node:crypto')
 const { VALID_EFFORTS, VALID_MODES, clampEffortToCap } = require('./config')
 const { buildDiffsForChanges } = require('./diff')
 const { decoratePromptForSubagentReplies, parseSubagentReplies } = require('./subagent-parser')
+const {
+  inferSubagentCount,
+  inferTaskMode,
+  findMatchingConversation,
+  advanceStaleFollowup,
+  buildLocalHistoryRecap,
+} = require('./router')
 
 class JobRunner extends EventEmitter {
   constructor({ bridgeClient, jobStore, settingsStore }) {
@@ -39,20 +46,30 @@ class JobRunner extends EventEmitter {
       throw new Error('files total size cannot exceed 512 KB')
     }
 
-    const rawCount = usePanelOverride ? settings.default_count : (rawArgs.count !== undefined ? Number(rawArgs.count) : settings.default_count)
-    const count = Number(rawCount)
+    // Count: when panel is 'auto' (default), infer from prompt / caller; when panel pins 1-4 & panel_override is on, use pinned count
+    let count
+    if (usePanelOverride && settings.default_count !== 'auto') {
+      count = Number(settings.default_count)
+    } else if (settings.default_count === 'auto') {
+      count = inferSubagentCount(prompt, rawArgs.count)
+    } else {
+      count = rawArgs.count !== undefined ? Number(rawArgs.count) : Number(settings.default_count)
+    }
     if (!Number.isInteger(count) || count < 1 || count > 4) {
       throw new Error('count must be an integer between 1 and 4')
     }
 
+    // Mode: panel default is workspace_write (Diff) — safe fallback to readonly when no files are attached
     let mode
-    if (usePanelOverride) {
-      // Safe guard: if panel mode is workspace_write but relay sent no files, fall back to readonly instead of failing
+    if (usePanelOverride && settings.default_mode !== 'auto') {
       mode = settings.default_mode === 'workspace_write' && files.length === 0
         ? 'readonly'
         : settings.default_mode
+    } else if (settings.default_mode === 'auto') {
+      mode = inferTaskMode(prompt, files, rawArgs.mode)
     } else {
-      mode = rawArgs.mode !== undefined ? rawArgs.mode : settings.default_mode
+      const candidate = rawArgs.mode !== undefined ? rawArgs.mode : settings.default_mode
+      mode = candidate === 'workspace_write' && files.length === 0 ? 'readonly' : candidate
     }
     if (!VALID_MODES.includes(mode)) {
       throw new Error(`mode must be one of: ${VALID_MODES.join(', ')}`)
@@ -76,11 +93,32 @@ class JobRunner extends EventEmitter {
     }
     const { applied: appliedEffort, clamped: effortClamped } = clampEffortToCap(requestedEffort, settings.max_effort)
 
-    const followup = rawArgs.followup !== undefined && rawArgs.followup !== ''
+    const session = typeof rawArgs.session === 'string' && rawArgs.session.trim()
+      ? rawArgs.session.trim().slice(0, 80)
+      : null
+    const forceNewSession = Boolean(rawArgs.new_session)
+
+    let followup = rawArgs.followup !== undefined && rawArgs.followup !== '' && rawArgs.followup !== 'auto'
       ? String(rawArgs.followup).trim()
       : undefined
-    if (followup !== undefined && !followup.startsWith('dot_')) {
-      throw new Error('followup must be a dot_<uuid> chain id returned by a previous job')
+    let matchedSessionReason = null
+    const allJobs = Object.values(this.jobStore.jobs || {})
+
+    if (followup !== undefined) {
+      if (!followup.startsWith('dot_')) {
+        throw new Error('followup must be a dot_<uuid> chain id returned by a previous job')
+      }
+      const advanced = advanceStaleFollowup(followup, allJobs)
+      if (advanced.advancedFrom) {
+        followup = advanced.followup
+        matchedSessionReason = 'advanced_chain'
+      }
+    } else if (!forceNewSession && settings.auto_match_session) {
+      const matched = findMatchingConversation({ prompt, files, model, session, jobs: allJobs })
+      if (matched) {
+        followup = matched.followup
+        matchedSessionReason = matched.reason
+      }
     }
 
     const includeFullContent = rawArgs.include_full_content !== undefined ? Boolean(rawArgs.include_full_content) : true
@@ -99,6 +137,8 @@ class JobRunner extends EventEmitter {
       appliedEffort,
       effortClamped,
       panelOverridden: usePanelOverride,
+      session,
+      matchedSessionReason,
       files,
       followup,
       includeFullContent,
@@ -139,6 +179,8 @@ class JobRunner extends EventEmitter {
         effortClamped: norm.effortClamped,
         panelOverridden: norm.panelOverridden,
         mode: norm.mode,
+        session: norm.session,
+        matchedSessionReason: norm.matchedSessionReason,
         followup: norm.followup || null,
         include_full_content: norm.includeFullContent,
         files: norm.files,
@@ -174,45 +216,68 @@ class JobRunner extends EventEmitter {
     }
     if (norm.followup) bridgePayload.followup = norm.followup
 
-    try {
-      const rawResult = await this.bridgeClient.delegateStream(bridgePayload, {
-        signal: controller.signal,
-        jobTimeoutMs: norm.settings.job_timeout_ms,
-        idleTimeoutMs: norm.settings.idle_timeout_ms,
-        onEvent: ev => {
-          const job = this.jobStore.get(jobId)
-          if (!job || job.status !== 'running') return
-          const ts = new Date().toISOString()
-          job.lastEventAt = ts
+    const streamOpts = {
+      signal: controller.signal,
+      jobTimeoutMs: norm.settings.job_timeout_ms,
+      idleTimeoutMs: norm.settings.idle_timeout_ms,
+      onEvent: ev => {
+        const job = this.jobStore.get(jobId)
+        if (!job || job.status !== 'running') return
+        const ts = new Date().toISOString()
+        job.lastEventAt = ts
 
-          if (ev.type === 'progress' && ev.text) {
-            job.progress = [...(job.progress || []), { ts, text: ev.text }].slice(-30)
-            this.jobStore.save()
-            this._emit('job_progress', { job_id: jobId, ts, text: ev.text })
-          } else if (ev.type === 'agent' && ev.agent) {
-            const a = ev.agent
-            const key = a.id || a.path || `agent_${agentMap.size + 1}`
-            const prev = agentMap.get(key) || {}
-            const startedAt = prev.startedAt || (a.status === 'started' ? ts : ts)
-            const completedAt = a.status === 'completed' ? ts : (prev.completedAt || null)
-            const durationMs = completedAt ? Math.max(0, Date.parse(completedAt) - Date.parse(startedAt)) : null
-            const merged = {
-              id: a.id || prev.id || key,
-              path: a.path || prev.path || '',
-              status: a.status || prev.status || 'started',
-              model: a.model || prev.model || norm.model,
-              effort: a.effort || prev.effort || norm.appliedEffort,
-              startedAt,
-              completedAt,
-              duration_ms: durationMs,
-            }
-            agentMap.set(key, merged)
-            job.agents = [...agentMap.values()]
-            this.jobStore.save()
-            this._emit('job_agent', { job_id: jobId, agent: merged, agents: job.agents })
+        if (ev.type === 'progress' && ev.text) {
+          job.progress = [...(job.progress || []), { ts, text: ev.text }].slice(-30)
+          this.jobStore.save()
+          this._emit('job_progress', { job_id: jobId, ts, text: ev.text })
+        } else if (ev.type === 'agent' && ev.agent) {
+          const a = ev.agent
+          const key = a.id || a.path || `agent_${agentMap.size + 1}`
+          const prev = agentMap.get(key) || {}
+          const startedAt = prev.startedAt || ts
+          const completedAt = a.status === 'completed' ? ts : (prev.completedAt || null)
+          const durationMs = completedAt ? Math.max(0, Date.parse(completedAt) - Date.parse(startedAt)) : null
+          const merged = {
+            id: a.id || prev.id || key,
+            path: a.path || prev.path || '',
+            status: a.status || prev.status || 'started',
+            model: a.model || prev.model || norm.model,
+            effort: a.effort || prev.effort || norm.appliedEffort,
+            startedAt,
+            completedAt,
+            duration_ms: durationMs,
           }
-        },
-      })
+          agentMap.set(key, merged)
+          job.agents = [...agentMap.values()]
+          this.jobStore.save()
+          this._emit('job_agent', { job_id: jobId, agent: merged, agents: job.agents })
+        }
+      },
+    }
+
+    try {
+      let rawResult
+      try {
+        rawResult = await this.bridgeClient.delegateStream(bridgePayload, streamOpts)
+      } catch (firstErr) {
+        // Seamless recovery when upstream bridge rejects an expired/consumed followup chain
+        if (bridgePayload.followup && /上次任务不可用/.test(firstErr?.message || '')) {
+          const recap = buildLocalHistoryRecap(bridgePayload.followup, Object.values(this.jobStore.jobs || {}))
+          const recoveredPrompt = recap
+            ? `${recap}${bridgePayload.prompt}`.slice(0, 32000)
+            : bridgePayload.prompt
+          const retryPayload = { ...bridgePayload, prompt: recoveredPrompt }
+          delete retryPayload.followup
+          const job = this.jobStore.get(jobId)
+          if (job) {
+            job.args.matchedSessionReason = recap ? 'recovered_local_recap' : 'fresh_after_expired_followup'
+            this.jobStore.save()
+          }
+          rawResult = await this.bridgeClient.delegateStream(retryPayload, streamOpts)
+        } else {
+          throw firstErr
+        }
+      }
 
       // Merge final upstream agents with our tracked timing metadata
       const finalAgents = Array.isArray(rawResult.agents) && rawResult.agents.length > 0
@@ -383,6 +448,8 @@ class JobRunner extends EventEmitter {
       panel_overridden: Boolean(job.args?.panelOverridden),
       count: job.args?.count || null,
       mode: job.args?.mode || 'readonly',
+      session: job.args?.session || null,
+      matched_session_reason: job.args?.matchedSessionReason || null,
       parent_followup: job.args?.followup || null,
       files: job.args?.filesMeta || [],
       progress: job.progress || [],

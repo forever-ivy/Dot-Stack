@@ -6,6 +6,7 @@ const path = require('node:path')
 
 const VALID_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
 const VALID_MODES = ['readonly', 'workspace_write']
+const VALID_SETTING_MODES = ['auto', 'readonly', 'workspace_write']
 const EFFORT_RANK = Object.fromEntries(VALID_EFFORTS.map((e, i) => [e, i]))
 
 function expandHome(p) {
@@ -74,6 +75,21 @@ function clampEffortToCap(effort, maxEffort) {
   return { applied: eff, clamped: false }
 }
 
+function normalizeDefaultCount(val, fallback = 'auto') {
+  if (val === undefined || val === null || val === '') return fallback
+  if (String(val).trim().toLowerCase() === 'auto') return 'auto'
+  const n = Number(val)
+  if (Number.isInteger(n) && n >= 1 && n <= 4) return n
+  return fallback
+}
+
+function normalizeDefaultMode(val, fallback = 'workspace_write') {
+  if (val === undefined || val === null || val === '') return fallback
+  const s = String(val).trim()
+  if (VALID_SETTING_MODES.includes(s)) return s
+  return fallback
+}
+
 function loadConfig(overrides = {}) {
   const repoRoot = path.resolve(__dirname, '..')
   const dotEnv = overrides.skipDotEnv ? {} : loadDotEnv(path.join(repoRoot, '.env'))
@@ -102,14 +118,15 @@ function loadConfig(overrides = {}) {
     defaultSettings: {
       default_effort: normalizeEffort(overrides.defaultEffort || env.DOT_DEFAULT_EFFORT, 'high'),
       max_effort: normalizeOptionalEffort(overrides.maxEffort !== undefined ? overrides.maxEffort : env.DOT_MAX_EFFORT),
-      default_count: overrides.defaultCount ?? parseIntOpt(env.DOT_DEFAULT_COUNT, 2, { min: 1, max: 4 }),
+      default_count: normalizeDefaultCount(overrides.defaultCount !== undefined ? overrides.defaultCount : env.DOT_DEFAULT_COUNT, 'auto'),
       default_model: overrides.defaultModel || env.DOT_DEFAULT_MODEL || 'gpt-6.3-astra',
-      default_mode: VALID_MODES.includes(overrides.defaultMode || env.DOT_DEFAULT_MODE) ? (overrides.defaultMode || env.DOT_DEFAULT_MODE) : 'readonly',
+      default_mode: normalizeDefaultMode(overrides.defaultMode !== undefined ? overrides.defaultMode : env.DOT_DEFAULT_MODE, 'workspace_write'),
       max_concurrency: overrides.maxConcurrency ?? parseIntOpt(env.DOT_MAX_CONCURRENCY, 2, { min: 1, max: 8 }),
       job_timeout_ms: overrides.jobTimeoutMs ?? parseIntOpt(env.DOT_JOB_TIMEOUT_MS, 480000, { min: 1000, max: 3600000 }),
       idle_timeout_ms: overrides.idleTimeoutMs ?? parseIntOpt(env.DOT_IDLE_TIMEOUT_MS, 180000, { min: 1000, max: 3600000 }),
       structured_subagent_replies: overrides.structuredSubagentReplies ?? parseBoolOpt(env.DOT_STRUCTURED_REPLIES, true),
       panel_override: overrides.panelOverride ?? parseBoolOpt(env.DOT_PANEL_OVERRIDE, true),
+      auto_match_session: overrides.autoMatchSession ?? parseBoolOpt(env.DOT_AUTO_MATCH_SESSION, true),
     },
   }
   return config
@@ -125,6 +142,7 @@ function atomicWriteJson(filePath, data) {
 module.exports = {
   VALID_EFFORTS,
   VALID_MODES,
+  VALID_SETTING_MODES,
   EFFORT_RANK,
   expandHome,
   clampEffortToCap,

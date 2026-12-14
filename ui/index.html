@@ -75,16 +75,18 @@
         <div class="controls-row">
           <select id="defaultEffortSelect" class="pill-select" aria-label="Effort" title="全局 Effort"></select>
 
-          <select id="defaultCountSelect" class="pill-select" aria-label="子代理数" title="并行子代理数">
+          <select id="defaultCountSelect" class="pill-select" aria-label="子代理数" title="并行子代理数（默认自动判断）">
+            <option value="auto">自动代理</option>
             <option value="1">1 代理</option>
             <option value="2">2 代理</option>
             <option value="3">3 代理</option>
             <option value="4">4 代理</option>
           </select>
 
-          <select id="defaultModeSelect" class="pill-select" aria-label="模式" title="文件模式">
-            <option value="readonly">只读</option>
+          <select id="defaultModeSelect" class="pill-select" aria-label="模式" title="文件模式（默认 Diff，无文件自动只读）">
             <option value="workspace_write">Diff</option>
+            <option value="readonly">只读</option>
+            <option value="auto">自动</option>
           </select>
 
           <button class="toggle-pill" id="panelOverrideBtn" type="button" aria-pressed="true" title="开启后忽略宿主传入参数，强制使用本面板设置">
@@ -129,6 +131,10 @@
             <label class="check-row">
               <input type="checkbox" id="structuredRepliesCheck" />
               <span>分栏保留各子代理回复</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="autoMatchSessionCheck" checked />
+              <span>自动识别原对话</span>
             </label>
             <label class="check-row">
               <input type="checkbox" id="autoFollowCheck" checked />
