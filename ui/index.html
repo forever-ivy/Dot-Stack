@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -8,236 +8,269 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Status Header -->
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-dot" id="sseDot" title="SSE 实时连接状态"></span>
-        <h1>Dot-Stack</h1>
-        <span class="badge badge-muted" id="versionBadge">v1.0.0</span>
+    <!-- Left Sidebar (ChatGPT / Codex Style) -->
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/>
+              <circle cx="12" cy="12" r="3.2" fill="currentColor"/>
+            </svg>
+          </span>
+          <span class="brand-name">Dot-Stack</span>
+          <span class="brand-ver" id="versionBadge">v1.0</span>
+        </div>
+        <button class="btn-new-task" id="newTaskBtn" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          <span>新任务</span>
+        </button>
       </div>
-      <div class="status-strip">
-        <span class="pill" id="bridgeBadge">Bridge: 检查中…</span>
-        <span class="pill" id="mcpBadge">MCP :14327</span>
-        <span class="pill" id="concurrencyBadge">并发 0/2</span>
-        <span class="pill" id="credBadge" hidden>凭据</span>
-        <button class="btn btn-ghost btn-sm" id="toggleSettingsBtn" type="button">参数设置 ▾</button>
-        <button class="btn btn-primary btn-sm" id="newTaskBtn" type="button">+ 新建任务</button>
+
+      <div class="sidebar-filter-row">
+        <span class="sidebar-section-label">最近任务</span>
+        <select id="statusFilter" class="ghost-select" aria-label="按状态筛选">
+          <option value="all">全部</option>
+          <option value="running">运行中</option>
+          <option value="done">已完成</option>
+          <option value="error">失败</option>
+          <option value="cancelled">已取消</option>
+        </select>
       </div>
-    </header>
 
-    <!-- Runtime Settings Bar (shared live with ChatGPT App / MCP / CLI) -->
-    <section class="settings-bar" id="settingsBar">
-      <div class="settings-grid">
-        <div class="setting-group setting-wide">
-          <label class="setting-label">
-            全局默认 Effort <span class="hint">（改完立即同步给 ChatGPT App 与 CLI）</span>
-          </label>
-          <div class="segmented" id="defaultEffortSeg"></div>
+      <div class="job-list" id="jobList">
+        <div class="empty-sidebar">暂无任务记录</div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="health-row">
+          <span class="status-dot" id="bridgeDot"></span>
+          <span id="bridgeBadge">Bridge 检查中…</span>
         </div>
-
-        <div class="setting-group">
-          <label class="setting-label" for="maxEffortSelect">Effort 上限锁</label>
-          <select id="maxEffortSelect" class="input-select"></select>
-        </div>
-
-        <div class="setting-group">
-          <label class="setting-label" for="defaultCountSelect">默认子代理数</label>
-          <select id="defaultCountSelect" class="input-select">
-            <option value="1">1 个</option>
-            <option value="2">2 个</option>
-            <option value="3">3 个</option>
-            <option value="4">4 个</option>
-          </select>
-        </div>
-
-        <div class="setting-group">
-          <label class="setting-label" for="defaultModeSelect">默认模式</label>
-          <select id="defaultModeSelect" class="input-select">
-            <option value="readonly">readonly (只读审查)</option>
-            <option value="workspace_write">workspace_write (生成改动)</option>
-          </select>
-        </div>
-
-        <div class="setting-group">
-          <label class="setting-label" for="maxConcurrencyInput">并发上限</label>
-          <input id="maxConcurrencyInput" class="input-num" type="number" min="1" max="8" />
-        </div>
-
-        <div class="setting-group">
-          <label class="setting-label" for="jobTimeoutInput">总超时 (秒)</label>
-          <input id="jobTimeoutInput" class="input-num" type="number" min="10" max="3600" />
-        </div>
-
-        <div class="setting-group">
-          <label class="setting-label" for="idleTimeoutInput">静默卡死 (秒)</label>
-          <input id="idleTimeoutInput" class="input-num" type="number" min="10" max="3600" />
-        </div>
-
-        <div class="setting-group setting-toggle">
-          <label class="checkbox-label">
-            <input type="checkbox" id="structuredRepliesCheck" />
-            <span>要求主线程分栏保留各子代理独立回复</span>
-          </label>
-          <button class="btn btn-ghost btn-xs" id="resetSettingsBtn" type="button">恢复默认</button>
+        <div class="health-sub">
+          <span id="mcpBadge">MCP :14327</span>
+          <span class="sep">·</span>
+          <span id="concurrencyBadge">并发 0/2</span>
+          <span class="sep" id="credSep" hidden>·</span>
+          <span id="credBadge" hidden></span>
         </div>
       </div>
-    </section>
+    </aside>
 
-    <!-- Main Split Workspace -->
-    <main class="workspace">
-      <!-- Left Sidebar: Job List -->
-      <aside class="sidebar">
-        <div class="sidebar-header">
-          <span class="sidebar-title">任务记录</span>
-          <select id="statusFilter" class="input-select input-select-xs">
-            <option value="all">全部状态</option>
-            <option value="running">运行中</option>
-            <option value="done">已完成</option>
-            <option value="error">失败</option>
-            <option value="cancelled">已取消</option>
-          </select>
+    <!-- Main Column -->
+    <div class="main-col">
+      <!-- Minimal Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="btn-icon" id="closeComposerBtn" type="button" hidden title="返回当前任务详情">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+            <span>返回详情</span>
+          </button>
+          <div class="quick-effort-bar" title="全局默认 Effort（改完立即同步给 ChatGPT App 与 CLI）">
+            <span class="quick-label">默认 Effort</span>
+            <div class="segmented" id="defaultEffortSeg"></div>
+          </div>
         </div>
-        <div class="job-list" id="jobList">
-          <div class="empty-state">暂无任务，点右上角「+ 新建任务」或从 ChatGPT App 发起。</div>
-        </div>
-      </aside>
 
-      <!-- Right Pane: Composer or Job Inspector -->
-      <section class="detail-pane">
-        <!-- Composer View -->
-        <div class="composer card" id="composerView">
-          <div class="card-header">
+        <div class="topbar-right">
+          <span class="sse-pill" id="ssePill" title="实时事件连接">
+            <span class="status-dot" id="sseDot"></span>
+            <span id="sseLabel">实时</span>
+          </span>
+          <button class="btn-ghost" id="toggleSettingsBtn" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>参数</span>
+          </button>
+          <button class="btn-icon-only" id="themeToggleBtn" type="button" title="切换浅色 / 深色模式" aria-label="切换主题">
+            <svg id="themeIconSun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            <svg id="themeIconMoon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" hidden><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Collapsible Settings Panel (Hidden by Default for Cleanliness) -->
+      <section class="settings-drawer" id="settingsBar" hidden>
+        <div class="settings-inner">
+          <div class="settings-head">
             <div>
-              <h2 id="composerTitle">新建子代理委派任务</h2>
-              <p class="subtext">支持实时进度追踪、分栏查看每个子代理回复及多轮 Follow-up 续接。</p>
+              <div class="settings-title">运行时全局参数</div>
+              <div class="settings-desc">修改后立即持久化，并实时同步给 ChatGPT App（MCP）与本地 CLI，无需重启服务。</div>
             </div>
-            <button class="btn btn-ghost btn-sm" id="closeComposerBtn" type="button" hidden>返回详情</button>
+            <button class="btn-text" id="resetSettingsBtn" type="button">恢复默认</button>
+          </div>
+          <div class="settings-grid">
+            <div class="setting-field">
+              <label for="maxEffortSelect">Effort 上限锁</label>
+              <select id="maxEffortSelect" class="control-input"></select>
+            </div>
+            <div class="setting-field">
+              <label for="defaultCountSelect">默认子代理数</label>
+              <select id="defaultCountSelect" class="control-input">
+                <option value="1">1 个</option>
+                <option value="2">2 个</option>
+                <option value="3">3 个</option>
+                <option value="4">4 个</option>
+              </select>
+            </div>
+            <div class="setting-field">
+              <label for="defaultModeSelect">默认模式</label>
+              <select id="defaultModeSelect" class="control-input">
+                <option value="readonly">readonly (只读)</option>
+                <option value="workspace_write">workspace_write (输出 Diff)</option>
+              </select>
+            </div>
+            <div class="setting-field">
+              <label for="maxConcurrencyInput">并发上限</label>
+              <input id="maxConcurrencyInput" class="control-input mono" type="number" min="1" max="8" />
+            </div>
+            <div class="setting-field">
+              <label for="jobTimeoutInput">总超时 (秒)</label>
+              <input id="jobTimeoutInput" class="control-input mono" type="number" min="10" max="3600" />
+            </div>
+            <div class="setting-field">
+              <label for="idleTimeoutInput">静默超时 (秒)</label>
+              <input id="idleTimeoutInput" class="control-input mono" type="number" min="10" max="3600" />
+            </div>
+          </div>
+          <div class="settings-foot">
+            <label class="switch-label">
+              <input type="checkbox" id="structuredRepliesCheck" />
+              <span>要求主线程按角色分栏保留各子代理独立回复</span>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- Main Scrollable Canvas -->
+      <main class="canvas">
+        <!-- Composer View (Centered OpenAI / Codex Style) -->
+        <section class="composer-wrap" id="composerView">
+          <div class="composer-hero">
+            <h2 id="composerTitle">想让云端子代理协作完成什么？</h2>
+            <p class="composer-sub">一次派发 1–4 个并行子代理，实时追踪进度、查看分栏回复并预览代码 Diff。</p>
           </div>
 
-          <div class="followup-banner" id="followupBanner" hidden>
-            <span>续接会话：<code id="followupValue"></code></span>
-            <button class="btn btn-ghost btn-xs" id="clearFollowupBtn" type="button">清除续接</button>
+          <div class="followup-chip" id="followupBanner" hidden>
+            <span>续接上一轮会话 <code id="followupValue"></code></span>
+            <button class="chip-close" id="clearFollowupBtn" type="button" aria-label="清除续接">×</button>
           </div>
 
-          <form id="submitForm" class="composer-form">
-            <div class="form-row">
-              <div class="field">
-                <label for="taskEffort">本次 Effort</label>
-                <select id="taskEffort" class="input-select"></select>
-              </div>
-              <div class="field">
-                <label for="taskCount">子代理数量</label>
-                <select id="taskCount" class="input-select">
-                  <option value="1">1 个</option>
-                  <option value="2">2 个</option>
-                  <option value="3">3 个</option>
-                  <option value="4">4 个</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="taskMode">文件权限</label>
-                <select id="taskMode" class="input-select">
-                  <option value="readonly">readonly (只读)</option>
-                  <option value="workspace_write">workspace_write (输出修改 Diff)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="taskModel">模型</label>
-                <select id="taskModel" class="input-select"></select>
-              </div>
-            </div>
+          <form id="submitForm" class="prompt-box" data-dropzone="true">
+            <textarea
+              id="taskPrompt"
+              rows="5"
+              placeholder="描述你的编码或审查任务…（支持直接拖拽文本代码文件到此框内，Cmd/Ctrl + Enter 提交）"
+            ></textarea>
 
-            <div class="field">
-              <label for="taskPrompt">任务描述 <span class="hint">（Cmd/Ctrl + Enter 提交）</span></label>
-              <textarea id="taskPrompt" rows="6" placeholder="例如：让 2 个子代理分别从并发安全与边界条件视角审查附件代码，并给出最小修复方案。"></textarea>
-            </div>
+            <div class="attached-files" id="filePills" hidden></div>
 
-            <div class="dropzone" id="dropzone">
-              <div class="dropzone-top">
-                <span>拖拽文本代码文件到这里，或 <label class="link-btn" for="fileInput">选择文件</label></span>
+            <div class="prompt-toolbar">
+              <div class="toolbar-controls">
+                <label class="tool-chip tool-chip-btn" for="fileInput" title="添加文本代码文件（最多 20 个，总计 ≤ 512 KB）">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                  <span id="fileStats">附件</span>
+                </label>
                 <input id="fileInput" type="file" multiple hidden />
-                <span class="hint" id="fileStats">0 / 20 个 · 0 KB / 512 KB</span>
-              </div>
-              <div class="file-pills" id="filePills"></div>
-            </div>
 
-            <div class="form-actions">
-              <label class="checkbox-label">
-                <input type="checkbox" id="taskStructured" checked />
-                <span>分栏保留各子代理独立回复</span>
-              </label>
-              <button class="btn btn-primary" id="submitBtn" type="submit">派发任务</button>
+                <select id="taskEffort" class="tool-select" title="本次任务 Effort"></select>
+
+                <select id="taskCount" class="tool-select" title="并行子代理数">
+                  <option value="1">1 子代理</option>
+                  <option value="2">2 子代理</option>
+                  <option value="3">3 子代理</option>
+                  <option value="4">4 子代理</option>
+                </select>
+
+                <select id="taskMode" class="tool-select" title="文件权限模式">
+                  <option value="readonly">只读审查</option>
+                  <option value="workspace_write">输出代码 Diff</option>
+                </select>
+
+                <select id="taskModel" class="tool-select" title="模型"></select>
+              </div>
+
+              <div class="toolbar-right">
+                <label class="mini-check" title="要求主线程分栏保留每个子代理的独立回复">
+                  <input type="checkbox" id="taskStructured" checked />
+                  <span>分栏回复</span>
+                </label>
+                <button class="btn-submit" id="submitBtn" type="submit" title="派发任务 (Cmd/Ctrl + Enter)">
+                  <span>派发</span>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+                </button>
+              </div>
             </div>
           </form>
-        </div>
+        </section>
 
         <!-- Job Detail Inspector -->
-        <div class="inspector" id="inspectorView" hidden>
-          <div class="card inspector-header">
-            <div class="inspector-title-row">
-              <div class="inspector-badges">
-                <span class="status-badge" id="detailStatus"></span>
-                <span class="badge badge-muted" id="detailSource"></span>
-                <span class="badge badge-accent" id="detailEffort"></span>
-                <span class="badge badge-muted" id="detailModel"></span>
-                <span class="badge badge-muted" id="detailMode"></span>
-                <span class="badge badge-muted" id="detailElapsed"></span>
-                <span class="badge badge-warn" id="detailIdle" hidden></span>
+        <article class="inspector-wrap" id="inspectorView" hidden>
+          <header class="task-header">
+            <div class="task-header-top">
+              <div class="meta-pills">
+                <span class="status-pill" id="detailStatus"></span>
+                <span class="meta-tag" id="detailEffort"></span>
+                <span class="meta-tag" id="detailModel"></span>
+                <span class="meta-tag" id="detailMode"></span>
+                <span class="meta-tag" id="detailSource"></span>
+                <span class="meta-tag mono" id="detailElapsed"></span>
+                <span class="meta-tag warn mono" id="detailIdle" hidden></span>
               </div>
-              <div class="inspector-actions">
-                <button class="btn btn-danger btn-sm" id="cancelJobBtn" type="button" hidden>取消任务</button>
-                <button class="btn btn-primary btn-sm" id="followupJobBtn" type="button" hidden>继续追问 (Follow-up)</button>
+              <div class="task-actions">
+                <button class="btn-danger-outline" id="cancelJobBtn" type="button" hidden>取消</button>
+                <button class="btn-primary-sm" id="followupJobBtn" type="button" hidden>继续追问</button>
               </div>
             </div>
-            <div class="detail-prompt" id="detailPrompt"></div>
-            <div class="detail-meta" id="detailMeta"></div>
-          </div>
+            <h2 class="task-prompt-title" id="detailPrompt"></h2>
+            <div class="task-meta-line" id="detailMeta"></div>
+          </header>
 
-          <div class="error-box" id="detailError" hidden></div>
+          <div class="error-banner" id="detailError" hidden></div>
 
-          <!-- Live Coordinator Progress -->
-          <div class="card" id="progressCard" hidden>
-            <div class="section-title">主线程实时口述进度</div>
-            <ul class="progress-list" id="progressList"></ul>
-          </div>
+          <!-- Live Coordinator Timeline -->
+          <section class="section-block" id="progressCard" hidden>
+            <div class="section-kicker">思考与调度进度</div>
+            <ol class="timeline" id="progressList"></ol>
+          </section>
 
-          <!-- Subagents Status + Parsed Replies -->
-          <div class="card" id="subagentsCard">
-            <div class="section-header">
-              <span class="section-title">子代理状态与独立回复 <span class="hint" id="subagentsCountHint"></span></span>
-              <span class="hint">元信息来自上游实时流，分栏回复由主线程按角色保留并自动对齐</span>
+          <!-- Subagents Grid -->
+          <section class="section-block" id="subagentsCard">
+            <div class="section-head">
+              <div class="section-kicker">
+                子代理独立回复 <span class="kicker-count" id="subagentsCountHint"></span>
+              </div>
             </div>
             <div class="subagents-grid" id="subagentsGrid">
               <div class="empty-inline">等待云端主线程拉起子代理…</div>
             </div>
-          </div>
+          </section>
 
           <!-- Consolidated Summary -->
-          <div class="card" id="summaryCard" hidden>
-            <div class="section-header">
-              <span class="section-title">综合汇总</span>
-              <div class="section-actions">
-                <button class="btn btn-ghost btn-xs" id="toggleRawSummaryBtn" type="button">查看原文</button>
-                <button class="btn btn-ghost btn-xs" id="copySummaryBtn" type="button">复制汇总</button>
+          <section class="section-block" id="summaryCard" hidden>
+            <div class="section-head">
+              <div class="section-kicker">综合汇总</div>
+              <div class="section-tools">
+                <button class="btn-text" id="toggleRawSummaryBtn" type="button">原文</button>
+                <button class="btn-text" id="copySummaryBtn" type="button">复制</button>
               </div>
             </div>
-            <div class="markdown-body" id="summaryBody"></div>
-          </div>
+            <div class="summary-surface markdown-body" id="summaryBody"></div>
+          </section>
 
-          <!-- Unified Diffs (workspace_write) -->
-          <div class="card" id="diffsCard" hidden>
-            <div class="section-header">
-              <span class="section-title">代码改动（Unified Diff）</span>
-              <div class="section-actions">
-                <code class="cli-hint" id="cliApplyHint"></code>
-                <button class="btn btn-ghost btn-xs" id="copyApplyCmdBtn" type="button">复制 apply 命令</button>
+          <!-- Unified Diffs -->
+          <section class="section-block" id="diffsCard" hidden>
+            <div class="section-head">
+              <div class="section-kicker">代码改动</div>
+              <div class="section-tools">
+                <code class="cli-cmd" id="cliApplyHint"></code>
+                <button class="btn-text" id="copyApplyCmdBtn" type="button">复制 apply</button>
               </div>
             </div>
             <div id="diffsContainer"></div>
-          </div>
-        </div>
-      </section>
-    </main>
+          </section>
+        </article>
+      </main>
+    </div>
   </div>
 
   <div class="toast" id="toast" hidden></div>

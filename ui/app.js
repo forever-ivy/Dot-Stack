@@ -21,7 +21,7 @@ function showToast(msg) {
   el.textContent = msg
   el.hidden = false
   clearTimeout(showToast._t)
-  showToast._t = setTimeout(() => { el.hidden = true }, 2400)
+  showToast._t = setTimeout(() => { el.hidden = true }, 2200)
 }
 
 function escapeHtml(str) {
@@ -37,7 +37,6 @@ function renderMarkdown(md) {
   const raw = String(md || '').replace(/\r\n/g, '\n')
   if (!raw.trim()) return ''
 
-  // Extract fenced code blocks first so inline formatting doesn't touch code
   const codeBlocks = []
   let text = raw.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
     const idx = codeBlocks.length
@@ -80,11 +79,8 @@ function renderMarkdown(md) {
       continue
     }
     closeUl()
-    if (!trimmed) {
-      out.push('')
-    } else {
-      out.push(`<p>${inline(line)}</p>`)
-    }
+    if (!trimmed) out.push('')
+    else out.push(`<p>${inline(line)}</p>`)
   }
   closeUl()
 
@@ -101,48 +97,58 @@ async function api(url, opts = {}) {
   return data
 }
 
+/* ==================== Theme ==================== */
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme)
+  localStorage.setItem('dot-stack-theme', theme)
+  $('themeIconSun').hidden = theme === 'light'
+  $('themeIconMoon').hidden = theme === 'dark'
+}
+
+function initTheme() {
+  const saved = localStorage.getItem('dot-stack-theme')
+  applyTheme(saved === 'dark' ? 'dark' : 'light')
+}
+
+/* ==================== Header & Status ==================== */
 function renderHeader() {
   if (!state.sys) return
   $('versionBadge').textContent = `v${state.sys.version}`
   $('mcpBadge').textContent = `MCP :${state.sys.mcp_port}`
 
+  const bridgeDot = $('bridgeDot')
   const bridgeEl = $('bridgeBadge')
   if (state.sys.bridge?.ok) {
-    bridgeEl.textContent = `Bridge :${state.sys.bridge_port} 在线`
-    bridgeEl.className = 'pill ok'
+    bridgeDot.className = 'status-dot ok'
+    bridgeEl.textContent = `Bridge :${state.sys.bridge_port} 已连接`
   } else {
+    bridgeDot.className = 'status-dot offline'
     bridgeEl.textContent = `Bridge :${state.sys.bridge_port} 离线`
-    bridgeEl.className = 'pill err'
   }
 
   const running = state.jobs.filter(j => j.status === 'running').length
   const maxC = state.settings?.max_concurrency ?? 2
-  const concEl = $('concurrencyBadge')
-  concEl.textContent = `并发 ${running}/${maxC}`
-  concEl.className = running >= maxC ? 'pill warn' : 'pill'
+  $('concurrencyBadge').textContent = `并发 ${running}/${maxC}`
 
   const cred = state.sys.credentials
   const credEl = $('credBadge')
+  const credSep = $('credSep')
   if (cred && cred.available) {
     credEl.hidden = false
-    if (cred.expired) {
-      credEl.textContent = '凭据已过期'
-      credEl.className = 'pill err'
-    } else {
-      credEl.textContent = `Token 剩 ${cred.days_left} 天`
-      credEl.className = cred.days_left <= 3 ? 'pill warn' : 'pill ok'
-    }
+    credSep.hidden = false
+    credEl.textContent = cred.expired ? 'Token 已过期' : `Token ${cred.days_left}d`
   } else {
     credEl.hidden = true
+    credSep.hidden = true
   }
 }
 
+/* ==================== Settings ==================== */
 function renderSettingsControls() {
   if (!state.sys || !state.settings) return
   const efforts = state.sys.valid_efforts || []
   const s = state.settings
 
-  // Segmented default effort
   const seg = $('defaultEffortSeg')
   seg.innerHTML = ''
   for (const eff of efforts) {
@@ -154,7 +160,6 @@ function renderSettingsControls() {
     seg.appendChild(btn)
   }
 
-  // Max effort select
   const maxSel = $('maxEffortSelect')
   maxSel.innerHTML = '<option value="none">不限制</option>' +
     efforts.map(e => `<option value="${e}">${e}</option>`).join('')
@@ -167,11 +172,10 @@ function renderSettingsControls() {
   $('idleTimeoutInput').value = String(Math.round(s.idle_timeout_ms / 1000))
   $('structuredRepliesCheck').checked = Boolean(s.structured_subagent_replies)
 
-  // Composer defaults
   const taskEffort = $('taskEffort')
   const prevEffort = taskEffort.value
-  taskEffort.innerHTML = `<option value="">跟随默认 (${s.default_effort})</option>` +
-    efforts.map(e => `<option value="${e}">${e}</option>`).join('')
+  taskEffort.innerHTML = `<option value="">Effort: 默认 (${s.default_effort})</option>` +
+    efforts.map(e => `<option value="${e}">Effort: ${e}</option>`).join('')
   taskEffort.value = prevEffort
 
   const taskModel = $('taskModel')
@@ -193,12 +197,13 @@ async function patchSettings(patch) {
     state.settings = res.settings
     renderSettingsControls()
     renderHeader()
-    showToast('参数已保存并实时同步至 MCP / CLI')
+    showToast('已更新并同步至 MCP / CLI')
   } catch (err) {
     showToast('保存失败：' + err.message)
   }
 }
 
+/* ==================== Sidebar Job List ==================== */
 function renderJobList() {
   const container = $('jobList')
   const filtered = state.filter === 'all'
@@ -206,23 +211,23 @@ function renderJobList() {
     : state.jobs.filter(j => j.status === state.filter)
 
   if (filtered.length === 0) {
-    container.innerHTML = '<div class="empty-state">暂无匹配的任务记录。</div>'
+    container.innerHTML = '<div class="empty-sidebar">暂无匹配任务</div>'
     return
   }
 
   container.innerHTML = filtered.map(j => {
     const active = !state.showComposer && state.selectedJobId === j.job_id ? ' active' : ''
-    const dot = j.status === 'running' ? '<span class="pulse-dot"></span>' : ''
     return `
       <div class="job-item${active}" data-id="${escapeHtml(j.job_id)}">
-        <div class="job-item-top">
-          <span class="status-badge status-${escapeHtml(j.status)}">${dot}${escapeHtml(j.status)}</span>
-          <span class="badge badge-muted">${escapeHtml((j.source || 'mcp').toUpperCase())}</span>
+        <div class="job-item-title-row">
+          <span class="status-dot ${escapeHtml(j.status)}"></span>
+          <span class="job-item-task">${escapeHtml(j.task || '(无描述)')}</span>
         </div>
-        <div class="job-item-task">${escapeHtml(j.task || '(无描述)')}</div>
         <div class="job-item-meta">
           <span>${escapeHtml(j.effort || '-')}</span>
-          <span>agents ${escapeHtml(j.agents_summary || '0/0')}</span>
+          <span>·</span>
+          <span>${escapeHtml(j.agents_summary || '0/0')}</span>
+          <span>·</span>
           <span>${j.elapsed_seconds}s</span>
         </div>
       </div>
@@ -234,14 +239,14 @@ function renderJobList() {
   }
 }
 
+/* ==================== Subagents & Diffs ==================== */
 function renderSubagentCards(job) {
   const grid = $('subagentsGrid')
   const agents = Array.isArray(job.agents) ? job.agents : []
   const replies = Array.isArray(job.result?.subagent_replies) ? job.result.subagent_replies : []
 
-  $('subagentsCountHint').textContent = `(${job.agents_completed || 0}/${job.agents_seen || job.count || 0})`
+  $('subagentsCountHint').textContent = `${job.agents_completed || 0}/${job.agents_seen || job.count || 0}`
 
-  // Build unified card list: prefer parsed replies matched with agent metadata, plus any remaining live agents
   const cards = []
   const usedAgentIds = new Set()
 
@@ -274,30 +279,31 @@ function renderSubagentCards(job) {
   if (cards.length === 0) {
     grid.innerHTML = job.status === 'running'
       ? '<div class="empty-inline">等待云端主线程拉起子代理…</div>'
-      : '<div class="empty-inline">上游未回报独立子代理事件（单步回答或未拆分）。</div>'
+      : '<div class="empty-inline">本次任务未返回独立子代理事件。</div>'
     return
   }
 
   grid.innerHTML = cards.map((c, idx) => {
     const dur = c.duration_ms != null ? `${(c.duration_ms / 1000).toFixed(1)}s` : (c.status === 'started' ? '运行中…' : '')
-    const stDot = c.status === 'started' ? '<span class="pulse-dot"></span>' : ''
     const replyHtml = c.content
       ? `<div class="agent-reply markdown-body">${renderMarkdown(c.content)}</div>`
       : (job.status === 'running'
-          ? '<div class="agent-reply hint">子代理执行中，完成后在此显示独立回复…</div>'
-          : '<div class="agent-reply hint">该任务未按角色分节输出，请查看下方综合汇总。</div>')
+          ? '<div class="agent-reply empty-inline">正在执行中，完成后在此显示独立回复…</div>'
+          : '<div class="agent-reply empty-inline">未分节输出，请查看下方综合汇总。</div>')
     return `
-      <div class="agent-card ${escapeHtml(c.status)}">
+      <div class="agent-card">
         <div class="agent-card-head">
-          <span class="agent-role">${escapeHtml(c.role)}</span>
-          <span class="status-badge status-${c.status === 'completed' ? 'done' : 'running'}">${stDot}${escapeHtml(c.status)}</span>
+          <div class="agent-role-wrap">
+            <span class="status-dot ${escapeHtml(c.status)}"></span>
+            <span class="agent-role">${escapeHtml(c.role)}</span>
+            ${c.path ? `<span class="agent-path">${escapeHtml(c.path)}</span>` : ''}
+          </div>
+          ${c.content ? `<button class="btn-text copy-agent-btn" data-idx="${idx}" type="button">复制</button>` : ''}
         </div>
         <div class="agent-meta">
-          ${c.path ? `<span>${escapeHtml(c.path)}</span>` : ''}
           ${c.model ? `<span>${escapeHtml(c.model)}</span>` : ''}
-          ${c.effort ? `<span>effort:${escapeHtml(c.effort)}</span>` : ''}
+          ${c.effort ? `<span>effort ${escapeHtml(c.effort)}</span>` : ''}
           ${dur ? `<span>${escapeHtml(dur)}</span>` : ''}
-          ${c.content ? `<button class="btn btn-ghost btn-xs copy-agent-btn" data-idx="${idx}" type="button">复制</button>` : ''}
         </div>
         ${replyHtml}
       </div>
@@ -323,8 +329,7 @@ function renderDiffs(job) {
     return
   }
   card.hidden = false
-  const applyCmd = `node bin/dot-cli.js apply ${job.job_id} --dry-run`
-  $('cliApplyHint').textContent = applyCmd
+  $('cliApplyHint').textContent = `node bin/dot-cli.js apply ${job.job_id} --dry-run`
 
   const container = $('diffsContainer')
   container.innerHTML = diffs.map((d, idx) => {
@@ -343,7 +348,7 @@ function renderDiffs(job) {
             <span class="diff-stats-add">+${d.added}</span>
             <span class="diff-stats-del">-${d.removed}</span>
           </div>
-          <button class="btn btn-ghost btn-xs copy-diff-btn" data-idx="${idx}" type="button">复制 Diff</button>
+          <button class="btn-text copy-diff-btn" data-idx="${idx}" type="button">复制 Diff</button>
         </div>
         <pre class="diff-pre">${lines || '<span class="diff-line ctx">(无文本差异)</span>'}</pre>
       </div>
@@ -361,6 +366,7 @@ function renderDiffs(job) {
   }
 }
 
+/* ==================== Inspector ==================== */
 function renderInspector() {
   const job = state.selectedJob
   if (state.showComposer || !job) {
@@ -372,23 +378,24 @@ function renderInspector() {
 
   $('composerView').hidden = true
   $('inspectorView').hidden = false
+  $('closeComposerBtn').hidden = true
 
   const stEl = $('detailStatus')
-  stEl.className = `status-badge status-${job.status}`
-  stEl.innerHTML = (job.status === 'running' ? '<span class="pulse-dot"></span>' : '') + escapeHtml(job.status)
+  stEl.className = `status-pill status-${job.status}`
+  stEl.innerHTML = `<span class="status-dot ${escapeHtml(job.status)}"></span>${escapeHtml(job.status)}`
 
   $('detailSource').textContent = (job.source || 'mcp').toUpperCase()
   $('detailEffort').textContent = job.effort_clamped
-    ? `effort: ${job.effort} (由 ${job.requested_effort} 夹取)`
-    : `effort: ${job.effort || '-'}`
+    ? `effort ${job.effort} (由 ${job.requested_effort} 夹取)`
+    : `effort ${job.effort || '-'}`
   $('detailModel').textContent = job.model || '-'
-  $('detailMode').textContent = job.mode || 'readonly'
-  $('detailElapsed').textContent = `耗时 ${job.elapsed_seconds}s`
+  $('detailMode').textContent = job.mode === 'workspace_write' ? 'workspace_write' : 'readonly'
+  $('detailElapsed').textContent = `${job.elapsed_seconds}s`
 
   const idleEl = $('detailIdle')
   if (job.status === 'running') {
     idleEl.hidden = false
-    idleEl.textContent = `距上次事件 ${job.last_event_seconds_ago}s`
+    idleEl.textContent = `静默 ${job.last_event_seconds_ago}s`
   } else {
     idleEl.hidden = true
   }
@@ -398,11 +405,11 @@ function renderInspector() {
 
   $('detailPrompt').textContent = job.prompt || job.task || ''
 
-  const metaParts = [`job_id: ${job.job_id}`]
-  if (job.parent_followup) metaParts.push(`parent: ${job.parent_followup}`)
-  if (job.followup) metaParts.push(`followup: ${job.followup}`)
+  const metaParts = [job.job_id]
+  if (job.parent_followup) metaParts.push(`parent ${job.parent_followup}`)
+  if (job.followup) metaParts.push(`followup ${job.followup}`)
   if (job.files && job.files.length) metaParts.push(`files: ${job.files.map(f => f.name).join(', ')}`)
-  $('detailMeta').textContent = metaParts.join(' · ')
+  $('detailMeta').textContent = metaParts.join('  ·  ')
 
   const errEl = $('detailError')
   if (job.error) {
@@ -412,7 +419,6 @@ function renderInspector() {
     errEl.hidden = true
   }
 
-  // Progress timeline
   const prog = Array.isArray(job.progress) ? job.progress : []
   const progCard = $('progressCard')
   if (prog.length > 0) {
@@ -427,14 +433,13 @@ function renderInspector() {
 
   renderSubagentCards(job)
 
-  // Summary
   const sumCard = $('summaryCard')
   if (job.result && (job.result.consolidated_summary || job.result.summary)) {
     sumCard.hidden = false
     const content = state.showRawSummary
       ? job.result.summary
       : (job.result.consolidated_summary || job.result.summary)
-    $('toggleRawSummaryBtn').textContent = state.showRawSummary ? '查看汇总' : '查看原文'
+    $('toggleRawSummaryBtn').textContent = state.showRawSummary ? '汇总视图' : '查看原文'
     $('summaryBody').innerHTML = state.showRawSummary
       ? `<pre><code>${escapeHtml(content)}</code></pre>`
       : renderMarkdown(content)
@@ -445,6 +450,7 @@ function renderInspector() {
   renderDiffs(job)
 }
 
+/* ==================== Data & Files ==================== */
 async function loadState() {
   state.sys = await api('/api/state')
   state.settings = state.sys.settings
@@ -475,14 +481,19 @@ async function selectJob(id) {
 
 function renderFilePills() {
   const totalBytes = state.files.reduce((acc, f) => acc + new Blob([f.content]).size, 0)
-  $('fileStats').textContent = `${state.files.length} / 20 个 · ${(totalBytes / 1024).toFixed(1)} KB / 512 KB`
+  $('fileStats').textContent = state.files.length > 0
+    ? `附件 ${state.files.length}/20 (${(totalBytes / 1024).toFixed(0)} KB)`
+    : '附件'
+
   const container = $('filePills')
+  container.hidden = state.files.length === 0
   container.innerHTML = state.files.map((f, i) => `
     <span class="file-pill">
       <span>${escapeHtml(f.name)}</span>
       <button type="button" data-idx="${i}" title="移除">×</button>
     </span>
   `).join('')
+
   for (const btn of container.querySelectorAll('button')) {
     btn.addEventListener('click', () => {
       state.files.splice(Number(btn.dataset.idx), 1)
@@ -516,11 +527,11 @@ function openComposer({ followupId = null } = {}) {
   state.showComposer = true
   state.followupId = followupId
   if (followupId) {
-    $('composerTitle').textContent = '基于历史会话继续追问（Follow-up）'
+    $('composerTitle').textContent = '继续追问这一轮会话'
     $('followupBanner').hidden = false
     $('followupValue').textContent = followupId
   } else {
-    $('composerTitle').textContent = '新建子代理委派任务'
+    $('composerTitle').textContent = '想让云端子代理协作完成什么？'
     $('followupBanner').hidden = true
   }
   renderJobList()
@@ -528,6 +539,7 @@ function openComposer({ followupId = null } = {}) {
   $('taskPrompt').focus()
 }
 
+/* ==================== SSE ==================== */
 function connectSse() {
   if (state.sse) state.sse.close()
   const es = new EventSource('/api/events')
@@ -545,10 +557,12 @@ function connectSse() {
   }
 
   es.addEventListener('connected', () => {
-    $('sseDot').className = 'brand-dot online'
+    $('sseDot').className = 'status-dot ok'
+    $('sseLabel').textContent = '实时'
   })
   es.onerror = () => {
-    $('sseDot').className = 'brand-dot offline'
+    $('sseDot').className = 'status-dot offline'
+    $('sseLabel').textContent = '重连中'
   }
   es.addEventListener('settings_updated', e => {
     try {
@@ -557,19 +571,7 @@ function connectSse() {
       renderHeader()
     } catch {}
   })
-  es.addEventListener('job_created', e => {
-    const data = JSON.parse(e.data)
-    refreshIfSelected(data.job_id)
-  })
-  es.addEventListener('job_progress', e => {
-    const data = JSON.parse(e.data)
-    refreshIfSelected(data.job_id)
-  })
-  es.addEventListener('job_agent', e => {
-    const data = JSON.parse(e.data)
-    refreshIfSelected(data.job_id)
-  })
-  for (const evtName of ['job_done', 'job_error', 'job_cancelled']) {
+  for (const evtName of ['job_created', 'job_progress', 'job_agent', 'job_done', 'job_error', 'job_cancelled']) {
     es.addEventListener(evtName, e => {
       const data = JSON.parse(e.data)
       refreshIfSelected(data.job_id)
@@ -577,9 +579,17 @@ function connectSse() {
   }
 }
 
+/* ==================== Events ==================== */
 function bindEvents() {
+  $('themeToggleBtn').addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') || 'light'
+    applyTheme(cur === 'light' ? 'dark' : 'light')
+  })
+
   $('toggleSettingsBtn').addEventListener('click', () => {
-    $('settingsBar').classList.toggle('collapsed')
+    const drawer = $('settingsBar')
+    drawer.hidden = !drawer.hidden
+    $('toggleSettingsBtn').classList.toggle('active', !drawer.hidden)
   })
 
   $('newTaskBtn').addEventListener('click', () => openComposer({ followupId: null }))
@@ -606,8 +616,7 @@ function bindEvents() {
     renderJobList()
   })
 
-  // Dropzone & file picker
-  const dz = $('dropzone')
+  const dz = $('submitForm')
   $('fileInput').addEventListener('change', e => {
     if (e.target.files?.length) addLocalFiles(e.target.files)
     e.target.value = ''
@@ -620,7 +629,6 @@ function bindEvents() {
     if (e.dataTransfer?.files?.length) addLocalFiles(e.dataTransfer.files)
   })
 
-  // Submit form
   $('taskPrompt').addEventListener('keydown', e => {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault()
@@ -654,7 +662,7 @@ function bindEvents() {
       renderFilePills()
       await loadJobs()
       await selectJob(res.job.job_id)
-      showToast('任务已派发')
+      showToast('已派发')
     } catch (err) {
       showToast('提交失败：' + err.message)
     } finally {
@@ -662,21 +670,18 @@ function bindEvents() {
     }
   })
 
-  // Detail buttons
   $('cancelJobBtn').addEventListener('click', async () => {
     if (!state.selectedJobId) return
     try {
       await api(`/api/jobs/${encodeURIComponent(state.selectedJobId)}/cancel`, { method: 'POST' })
-      showToast('已发送取消指令')
+      showToast('已取消任务')
     } catch (err) {
       showToast('取消失败：' + err.message)
     }
   })
 
   $('followupJobBtn').addEventListener('click', () => {
-    if (state.selectedJob?.followup) {
-      openComposer({ followupId: state.selectedJob.followup })
-    }
+    if (state.selectedJob?.followup) openComposer({ followupId: state.selectedJob.followup })
   })
 
   $('toggleRawSummaryBtn').addEventListener('click', () => {
@@ -700,21 +705,20 @@ function bindEvents() {
     }
   })
 
-  // Periodic elapsed/idle ticker for running jobs
   setInterval(() => {
     if (state.selectedJob?.status === 'running' && !state.showComposer) {
       state.selectedJob.elapsed_seconds += 1
       state.selectedJob.last_event_seconds_ago += 1
-      $('detailElapsed').textContent = `耗时 ${state.selectedJob.elapsed_seconds}s`
-      $('detailIdle').textContent = `距上次事件 ${state.selectedJob.last_event_seconds_ago}s`
+      $('detailElapsed').textContent = `${state.selectedJob.elapsed_seconds}s`
+      $('detailIdle').textContent = `静默 ${state.selectedJob.last_event_seconds_ago}s`
     }
   }, 1000)
 
-  // Periodic bridge health refresh
   setInterval(() => { loadState().catch(() => {}) }, 30000)
 }
 
 async function init() {
+  initTheme()
   bindEvents()
   await loadState()
   await loadJobs()
