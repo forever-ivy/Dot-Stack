@@ -109,6 +109,7 @@ function loadConfig(overrides = {}) {
       job_timeout_ms: overrides.jobTimeoutMs ?? parseIntOpt(env.DOT_JOB_TIMEOUT_MS, 480000, { min: 1000, max: 3600000 }),
       idle_timeout_ms: overrides.idleTimeoutMs ?? parseIntOpt(env.DOT_IDLE_TIMEOUT_MS, 180000, { min: 1000, max: 3600000 }),
       structured_subagent_replies: overrides.structuredSubagentReplies ?? parseBoolOpt(env.DOT_STRUCTURED_REPLIES, true),
+      panel_override: overrides.panelOverride ?? parseBoolOpt(env.DOT_PANEL_OVERRIDE, true),
     },
   }
   return config

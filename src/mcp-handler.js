@@ -14,11 +14,14 @@ function textResult(obj, { isError = false } = {}) {
 
 function buildToolDefinitions(settingsStore) {
   const s = settingsStore.get()
-  const capHint = s.max_effort ? ` (currently capped at "${s.max_effort}")` : ''
+  const capHint = s.max_effort ? ` (capped at "${s.max_effort}")` : ''
+  const panelHint = s.panel_override
+    ? ` Panel Override is ON: effort ("${s.default_effort}"), count (${s.default_count}), and model ("${s.default_model}") are controlled by the user's local Dot-Stack panel — pass only prompt (and optional files/followup).`
+    : ` Respect user-specified effort; if omitted, uses runtime default ("${s.default_effort}")${capHint}.`
   return [
     {
       name: 'dot_delegate_async',
-      description: `Submit a coding or analysis task to ChatGPT Dot with 1–4 parallel cloud subagents. Returns immediately with job_id; poll with dot_job. Supports multi-turn continuation via followup. Respect user-specified effort; if omitted, uses runtime default ("${s.default_effort}")${capHint}.`,
+      description: `Submit a task to ChatGPT Dot with parallel cloud subagents. Returns immediately with job_id; poll with dot_job (use wait_seconds=20 to avoid rapid polling). Supports multi-turn continuation via followup.${panelHint}`,
       inputSchema: {
         type: 'object',
         required: ['prompt'],
@@ -65,13 +68,20 @@ function buildToolDefinitions(settingsStore) {
     },
     {
       name: 'dot_job',
-      description: 'Check a submitted Dot job by job_id. Returns live progress, subagent statuses (started/completed), elapsed seconds, last_event_seconds_ago, and once finished: consolidated summary, parsed subagent_replies, followup id, and unified diffs (for workspace_write).',
+      description: 'Check a submitted Dot job by job_id. Pass wait_seconds (e.g. 20, max 25) to long-poll and return immediately when finished instead of rapid empty polling. Returns live progress, subagent statuses, and once finished: subagent_replies, consolidated_summary, followup id, and unified diffs.',
       inputSchema: {
         type: 'object',
         required: ['job_id'],
         additionalProperties: false,
         properties: {
           job_id: { type: 'string' },
+          wait_seconds: {
+            type: 'number',
+            minimum: 0,
+            maximum: 25,
+            default: 0,
+            description: 'Optional long-poll wait (0–25s). Recommended: 20 when polling from ChatGPT/Antigravity.',
+          },
           include_full_content: {
             type: 'boolean',
             description: 'Override whether to include full replacement contents in changes[] (defaults to job setting).',
@@ -121,6 +131,10 @@ function buildToolDefinitions(settingsStore) {
           job_timeout_ms: { type: 'integer', minimum: 5000, maximum: 3600000 },
           idle_timeout_ms: { type: 'integer', minimum: 5000, maximum: 3600000 },
           structured_subagent_replies: { type: 'boolean' },
+          panel_override: {
+            type: 'boolean',
+            description: 'When true, MCP calls use panel default_effort, default_count, default_model, and default_mode instead of host-chosen values.',
+          },
           reset: { type: 'boolean', description: 'Set true to restore default settings.' },
         },
       },
@@ -178,10 +192,11 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore }) {
               effort: formatted.effort,
               requested_effort: formatted.requested_effort,
               effort_clamped: formatted.effort_clamped,
+              panel_overridden: formatted.panel_overridden,
               count: formatted.count,
               model: formatted.model,
               mode: formatted.mode,
-              hint: 'Call dot_job with this job_id every 10–15s to view live subagent progress and final results.',
+              hint: 'Call dot_job with job_id and wait_seconds=20 to wait cleanly for completion and receive subagent_replies + summary.',
             }),
           }
         } catch (err) {
@@ -190,7 +205,7 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore }) {
       }
 
       if (name === 'dot_job') {
-        const job = jobStore.get(args.job_id)
+        const job = await jobRunner.waitForJob(args.job_id, args.wait_seconds)
         if (!job) {
           return { jsonrpc: '2.0', id, result: textResult({ status: 'unknown', job_id: args.job_id }) }
         }

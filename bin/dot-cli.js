@@ -414,6 +414,7 @@ async function main(argv = process.argv.slice(2), configOverrides = {}) {
     if (flags['max-concurrency']) patch.max_concurrency = Number(flags['max-concurrency'])
     if (flags['job-timeout-ms']) patch.job_timeout_ms = Number(flags['job-timeout-ms'])
     if (flags['idle-timeout-ms']) patch.idle_timeout_ms = Number(flags['idle-timeout-ms'])
+    if (flags['panel-override'] !== undefined) patch.panel_override = ['1', 'true', 'yes', 'on'].includes(String(flags['panel-override']).toLowerCase())
     const res = await mcpCall(endpoint, 'dot_config', patch)
     console.log(JSON.stringify(res.settings, null, 2))
     return

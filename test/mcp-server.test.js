@@ -187,12 +187,27 @@ test('End-to-end MCP streaming, 403 uiToken refresh, followup, diffs, config cla
     const toolNames = listRes.json.result.tools.map(t => t.name)
     assert.deepEqual(toolNames, ['dot_delegate_async', 'dot_job', 'dot_jobs', 'dot_cancel', 'dot_config'])
 
-    // 3) Live dot_config: set default_effort=medium and max_effort=high
-    const cfg = await mcpToolCall(mcpPort, 'dot_config', { default_effort: 'medium', max_effort: 'high' })
+    // 3) Panel override (default true): caller's effort/count are overridden by panel settings!
+    await mcpToolCall(mcpPort, 'dot_config', { default_effort: 'low', default_count: 3, panel_override: true })
+    const subOverride = await mcpToolCall(mcpPort, 'dot_delegate_async', { prompt: 'Panel override test', effort: 'ultra', count: 1 })
+    assert.equal(subOverride.data.effort, 'low')
+    assert.equal(subOverride.data.count, 3)
+    assert.equal(subOverride.data.panel_overridden, true)
+
+    // Test dot_job long-poll wait_seconds: returns as soon as job finishes (~40ms) without waiting full 5s
+    const t0 = Date.now()
+    const longPollDone = await mcpToolCall(mcpPort, 'dot_job', { job_id: subOverride.data.job_id, wait_seconds: 5 })
+    const waitedMs = Date.now() - t0
+    assert.equal(longPollDone.data.status, 'done')
+    assert.ok(waitedMs < 2000, `Expected early return on job completion, waited ${waitedMs}ms`)
+
+    // 4) Disable panel_override to test per-call effort + max_effort clamping
+    const cfg = await mcpToolCall(mcpPort, 'dot_config', { default_effort: 'medium', max_effort: 'high', default_count: 2, panel_override: false })
     assert.equal(cfg.data.settings.default_effort, 'medium')
     assert.equal(cfg.data.settings.max_effort, 'high')
+    assert.equal(cfg.data.settings.panel_override, false)
 
-    // 4) Request ultra -> clamped to high!
+    // Request ultra -> clamped to high!
     const sub1 = await mcpToolCall(mcpPort, 'dot_delegate_async', { prompt: 'Check architecture', effort: 'ultra', count: 2 })
     assert.equal(sub1.data.effort, 'high')
     assert.equal(sub1.data.requested_effort, 'ultra')

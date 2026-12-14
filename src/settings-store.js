@@ -86,6 +86,12 @@ class SettingsStore {
       }
       next.structured_subagent_replies = patch.structured_subagent_replies
     }
+    if (patch.panel_override !== undefined) {
+      if (typeof patch.panel_override !== 'boolean') {
+        throw new Error('panel_override must be a boolean')
+      }
+      next.panel_override = patch.panel_override
+    }
     return next
   }
 

@@ -15,33 +15,14 @@ class JobRunner extends EventEmitter {
     this.activeControllers = new Map()
   }
 
-  _validateAndNormalizeInput(rawArgs = {}) {
+  _validateAndNormalizeInput(rawArgs = {}, { source = 'mcp' } = {}) {
     const settings = this.settingsStore.get()
+    const usePanelOverride = source === 'mcp' && Boolean(settings.panel_override)
+
     const prompt = typeof rawArgs.prompt === 'string' ? rawArgs.prompt : ''
     if (!prompt.trim() || prompt.length > 32000) {
       throw new Error('prompt must be a non-empty string of 1–32000 characters')
     }
-
-    const count = rawArgs.count !== undefined ? Number(rawArgs.count) : settings.default_count
-    if (!Number.isInteger(count) || count < 1 || count > 4) {
-      throw new Error('count must be an integer between 1 and 4')
-    }
-
-    const mode = rawArgs.mode !== undefined ? rawArgs.mode : settings.default_mode
-    if (!VALID_MODES.includes(mode)) {
-      throw new Error(`mode must be one of: ${VALID_MODES.join(', ')}`)
-    }
-
-    const model = rawArgs.model !== undefined ? String(rawArgs.model).trim() : settings.default_model
-    if (!/^gpt-\d[\w.-]*$/.test(model)) {
-      throw new Error('model must be a valid GPT text model id (e.g. gpt-6.3-astra)')
-    }
-
-    const requestedEffort = rawArgs.effort !== undefined ? rawArgs.effort : settings.default_effort
-    if (!VALID_EFFORTS.includes(requestedEffort)) {
-      throw new Error(`effort must be one of: ${VALID_EFFORTS.join(', ')}`)
-    }
-    const { applied: appliedEffort, clamped: effortClamped } = clampEffortToCap(requestedEffort, settings.max_effort)
 
     const files = Array.isArray(rawArgs.files) ? rawArgs.files : []
     if (files.length > 20) {
@@ -57,9 +38,43 @@ class JobRunner extends EventEmitter {
     if (totalBytes > 512 * 1024) {
       throw new Error('files total size cannot exceed 512 KB')
     }
+
+    const rawCount = usePanelOverride ? settings.default_count : (rawArgs.count !== undefined ? Number(rawArgs.count) : settings.default_count)
+    const count = Number(rawCount)
+    if (!Number.isInteger(count) || count < 1 || count > 4) {
+      throw new Error('count must be an integer between 1 and 4')
+    }
+
+    let mode
+    if (usePanelOverride) {
+      // Safe guard: if panel mode is workspace_write but relay sent no files, fall back to readonly instead of failing
+      mode = settings.default_mode === 'workspace_write' && files.length === 0
+        ? 'readonly'
+        : settings.default_mode
+    } else {
+      mode = rawArgs.mode !== undefined ? rawArgs.mode : settings.default_mode
+    }
+    if (!VALID_MODES.includes(mode)) {
+      throw new Error(`mode must be one of: ${VALID_MODES.join(', ')}`)
+    }
     if (mode === 'workspace_write' && files.length === 0) {
       throw new Error('workspace_write mode requires at least one file snapshot')
     }
+
+    const model = usePanelOverride
+      ? settings.default_model
+      : (rawArgs.model !== undefined ? String(rawArgs.model).trim() : settings.default_model)
+    if (!/^gpt-\d[\w.-]*$/.test(model)) {
+      throw new Error('model must be a valid GPT text model id (e.g. gpt-6.3-astra)')
+    }
+
+    const requestedEffort = usePanelOverride
+      ? settings.default_effort
+      : (rawArgs.effort !== undefined ? rawArgs.effort : settings.default_effort)
+    if (!VALID_EFFORTS.includes(requestedEffort)) {
+      throw new Error(`effort must be one of: ${VALID_EFFORTS.join(', ')}`)
+    }
+    const { applied: appliedEffort, clamped: effortClamped } = clampEffortToCap(requestedEffort, settings.max_effort)
 
     const followup = rawArgs.followup !== undefined && rawArgs.followup !== ''
       ? String(rawArgs.followup).trim()
@@ -69,9 +84,11 @@ class JobRunner extends EventEmitter {
     }
 
     const includeFullContent = rawArgs.include_full_content !== undefined ? Boolean(rawArgs.include_full_content) : true
-    const structuredReplies = rawArgs.structured_subagent_replies !== undefined
-      ? Boolean(rawArgs.structured_subagent_replies)
-      : settings.structured_subagent_replies
+    const structuredReplies = usePanelOverride
+      ? Boolean(settings.structured_subagent_replies)
+      : (rawArgs.structured_subagent_replies !== undefined
+          ? Boolean(rawArgs.structured_subagent_replies)
+          : settings.structured_subagent_replies)
 
     return {
       prompt,
@@ -81,6 +98,7 @@ class JobRunner extends EventEmitter {
       requestedEffort,
       appliedEffort,
       effortClamped,
+      panelOverridden: usePanelOverride,
       files,
       followup,
       includeFullContent,
@@ -90,7 +108,7 @@ class JobRunner extends EventEmitter {
   }
 
   submit(rawArgs, { source = 'mcp' } = {}) {
-    const norm = this._validateAndNormalizeInput(rawArgs)
+    const norm = this._validateAndNormalizeInput(rawArgs, { source })
     const runningCount = this.jobStore.countRunning()
     if (runningCount >= norm.settings.max_concurrency) {
       const ids = this.jobStore.getRunningIds()
@@ -119,6 +137,7 @@ class JobRunner extends EventEmitter {
         effort: norm.appliedEffort,
         requestedEffort: norm.requestedEffort,
         effortClamped: norm.effortClamped,
+        panelOverridden: norm.panelOverridden,
         mode: norm.mode,
         followup: norm.followup || null,
         include_full_content: norm.includeFullContent,
@@ -262,6 +281,34 @@ class JobRunner extends EventEmitter {
     }
   }
 
+  waitForJob(jobId, waitSeconds = 0) {
+    const clampedSec = Math.min(25, Math.max(0, Number(waitSeconds) || 0))
+    const job = this.jobStore.get(jobId)
+    if (!job || job.status !== 'running' || clampedSec <= 0) {
+      return Promise.resolve(job)
+    }
+    return new Promise(resolve => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        this.off('event', onEvt)
+        resolve(this.jobStore.get(jobId))
+      }
+      const onEvt = evt => {
+        if (!['job_done', 'job_error', 'job_cancelled'].includes(evt.type)) return
+        if (evt.payload?.job_id === jobId) finish()
+      }
+      const timer = setTimeout(finish, clampedSec * 1000)
+      timer.unref?.()
+      this.on('event', onEvt)
+      // Re-check in case job finished between initial check and listener registration
+      const latest = this.jobStore.get(jobId)
+      if (!latest || latest.status !== 'running') finish()
+    })
+  }
+
   cancel(jobId, reason = 'cancelled by user') {
     const job = this.jobStore.get(jobId)
     if (!job) return { ok: false, status: 'unknown', job_id: jobId }
@@ -333,6 +380,7 @@ class JobRunner extends EventEmitter {
       effort: job.args?.effort || null,
       requested_effort: job.args?.requestedEffort || job.args?.effort || null,
       effort_clamped: Boolean(job.args?.effortClamped),
+      panel_overridden: Boolean(job.args?.panelOverridden),
       count: job.args?.count || null,
       mode: job.args?.mode || 'readonly',
       parent_followup: job.args?.followup || null,

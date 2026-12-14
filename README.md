@@ -3,7 +3,7 @@
 把 `chatgpt-dot-bridge`（ChatGPT Dot / `codex-aeon`）的**云端多子代理委派能力**封装成开箱即用的独立工程：
 
 - **异步 MCP 服务（`:14327/mcp`）**：对接 ChatGPT 官方 App（自定义连接器）或任意 MCP 客户端，告别同步阻塞超时；
-- **本地可视化控制面板（`:14328`）**：纯本机端口（不进公网 Funnel），可视化调节 `effort` 默认档位与上限锁、并发与超时，通过 SSE 实时追踪所有来源任务，**独立卡片展示各子代理状态与回复**，高亮查看 Unified Diff；
+- **本地可视化控制面板（`:14328`）**：纯本机端口（不进公网 Funnel），专注「**一键控参（支持 `面板控参` 强制接管宿主参数）+ 自动跟随实时查看每个子代理的独立回复**」，内置 Antigravity / ChatGPT 接入配置与「只传话」提示词一键复制；
 - **本机编码辅助 CLI（`bin/dot-cli.js`）**：一键打包本机文件或 `git diff` 提交、终端追踪进度、哈希防冲突安全 `apply` 写回工作区；
 - **零外部依赖**：基于 Node.js >= 20 原生模块，无需 `npm install` 即可直接运行与测试。
 
@@ -111,7 +111,7 @@ node bin/dot-cli.js apply <job_id>
 | `launchd/dot-mcp.plist.template` | 跨机器 macOS LaunchAgent 模板 |
 | `scripts/` | `install-launchd.sh`、`uninstall-launchd.sh`、`status.sh`、`start-funnel.sh`、`test-count2.sh` |
 | `test/` | 基于 `node:test` 的零依赖单元测试与集成测试（`npm test`） |
-| `docs/` | 架构说明、使用手册、故障复盘、版本考证与配额测算 |
+| `docs/` | 架构说明、使用手册、[传话提示词与 Antigravity/ChatGPT 接入](docs/06-传话提示词与接入.md)、故障复盘、版本考证与配额测算 |
 
 ## 6. 故障速查
 
