@@ -1,0 +1,367 @@
+'use strict'
+
+const { VALID_EFFORTS, VALID_MODES, clampEffortToCap } = require('./config')
+const { buildDiffsForChanges } = require('./diff')
+
+const VALID_STRATEGIES = ['auto', 'cloud', 'parallel', 'pipeline']
+
+/**
+ * Best-effort extraction of per-subagent specs when the user writes inline per-subagent effort hints, e.g.:
+ * "1(medium): 检查画面瑕疵 2(xhigh): 深度评估视频质量"
+ * or "子代理1用medium查日志；子代理2用xhigh重构"
+ */
+function parseInlineSubagents(prompt) {
+  const text = String(prompt || '').trim()
+  if (!text) return null
+
+  // Pattern 1: numbered items with explicit effort in parens: 1(medium): ... 2(xhigh): ...
+  const parenRe = /(?:^|[\n\r;；。])\s*(?:子代理\s*)?([1-4])\s*[（(]\s*(low|medium|high|xhigh|max|ultra|persistent)\s*[）)]\s*[:：.、]?\s*([^\n\r]+)/gi
+  const parenMatches = [...text.matchAll(parenRe)]
+  if (parenMatches.length >= 2) {
+    return parenMatches.slice(0, 4).map((m, idx) => ({
+      role: `subagent_${idx + 1}`,
+      effort: m[2].toLowerCase(),
+      prompt: m[3].trim(),
+    }))
+  }
+
+  // Pattern 2: "子代理1用medium..." / "代理2用xhigh..."
+  const cnRe = /(?:子代理|代理|角色|agent)\s*([1-4一二两三四])[^，,。；;\n]{0,12}?(?:用|使用|设为|effort\s*[=:：]?\s*)(low|medium|high|xhigh|max|ultra|persistent)\s*[,，:：]?\s*([^；;\n]+)/gi
+  const cnMatches = [...text.matchAll(cnRe)]
+  if (cnMatches.length >= 2) {
+    return cnMatches.slice(0, 4).map((m, idx) => ({
+      role: `subagent_${idx + 1}`,
+      effort: m[2].toLowerCase(),
+      prompt: m[3].trim(),
+    }))
+  }
+
+  return null
+}
+
+function sanitizeRoleSlug(role, fallbackIndex) {
+  const cleaned = String(role || '')
+    .trim()
+    .replace(/^\/root\//, '')
+    .replace(/[^\w\u4e00-\u9fa5.-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48)
+  return cleaned || `subagent_${fallbackIndex + 1}`
+}
+
+function normalizeSubagents(rawSubagents, { defaultEffort, maxEffort, defaultModel, defaultMode, hasFiles }) {
+  if (!Array.isArray(rawSubagents) || rawSubagents.length === 0) return null
+  if (rawSubagents.length > 4) {
+    throw new Error('subagents cannot exceed 4 items')
+  }
+  return rawSubagents.map((item, idx) => {
+    if (!item || typeof item !== 'object') {
+      throw new Error(`subagents[${idx}] must be an object`)
+    }
+    const role = String(item.role || `subagent_${idx + 1}`).trim().slice(0, 80)
+    const taskPrompt = String(item.prompt || '').trim()
+    if (!taskPrompt) {
+      throw new Error(`subagents[${idx}].prompt must be a non-empty string`)
+    }
+    const reqEffort = item.effort !== undefined && item.effort !== '' ? String(item.effort).trim() : defaultEffort
+    if (!VALID_EFFORTS.includes(reqEffort)) {
+      throw new Error(`subagents[${idx}].effort is invalid: ${reqEffort}`)
+    }
+    const { applied: appliedEffort, clamped } = clampEffortToCap(reqEffort, maxEffort)
+    const model = item.model ? String(item.model).trim() : defaultModel
+    if (!/^gpt-\d[\w.-]*$/.test(model)) {
+      throw new Error(`subagents[${idx}].model is invalid: ${model}`)
+    }
+    let mode = item.mode && VALID_MODES.includes(item.mode) ? item.mode : defaultMode
+    if (mode === 'workspace_write' && !hasFiles) mode = 'readonly'
+    return {
+      index: idx,
+      role,
+      slug: sanitizeRoleSlug(role, idx),
+      path: `/root/${sanitizeRoleSlug(role, idx)}`,
+      prompt: taskPrompt,
+      requestedEffort: reqEffort,
+      effort: appliedEffort,
+      effortClamped: clamped,
+      model,
+      mode,
+    }
+  })
+}
+
+function shouldUseLocalOrchestrator({ strategy, subagents, defaultStrategy }) {
+  const effective = strategy && strategy !== 'auto' ? strategy : defaultStrategy
+  if (effective === 'parallel' || effective === 'pipeline') {
+    return { useLocal: true, mode: effective }
+  }
+  if (effective === 'cloud') {
+    return { useLocal: false, mode: 'cloud' }
+  }
+  // auto: use local orchestrator whenever explicit/parsed subagents exist
+  if (Array.isArray(subagents) && subagents.length >= 1) {
+    return { useLocal: true, mode: 'parallel' }
+  }
+  return { useLocal: false, mode: 'cloud' }
+}
+
+async function runSingleSubagent({
+  bridgeClient,
+  spec,
+  fullPrompt,
+  files,
+  followup,
+  signal,
+  jobTimeoutMs,
+  idleTimeoutMs,
+  onStatus,
+  onProgress,
+}) {
+  const id = `local_${spec.index + 1}_${spec.slug}`
+  const startedAt = new Date().toISOString()
+  const baseAgent = {
+    id,
+    path: spec.path,
+    role: spec.role,
+    status: 'started',
+    model: spec.model,
+    effort: spec.effort,
+    startedAt,
+    completedAt: null,
+    duration_ms: null,
+  }
+  onStatus?.(baseAgent)
+
+  const payload = {
+    prompt: fullPrompt,
+    count: 1,
+    model: spec.model,
+    effort: spec.effort,
+    mode: spec.mode,
+    files,
+  }
+  if (followup) payload.followup = followup
+
+  let raw
+  try {
+    raw = await bridgeClient.delegateStream(payload, {
+      signal,
+      jobTimeoutMs,
+      idleTimeoutMs,
+      onEvent: ev => {
+        if (ev.type === 'progress' && ev.text) {
+          onProgress?.(`[${spec.role}] ${ev.text}`)
+        }
+      },
+    })
+  } catch (err) {
+    if (payload.followup && /上次任务不可用/.test(err?.message || '')) {
+      const retryPayload = { ...payload }
+      delete retryPayload.followup
+      raw = await bridgeClient.delegateStream(retryPayload, {
+        signal,
+        jobTimeoutMs,
+        idleTimeoutMs,
+        onEvent: ev => {
+          if (ev.type === 'progress' && ev.text) {
+            onProgress?.(`[${spec.role}] ${ev.text}`)
+          }
+        },
+      })
+    } else {
+      throw err
+    }
+  }
+
+  const completedAt = new Date().toISOString()
+  const durationMs = Math.max(0, Date.parse(completedAt) - Date.parse(startedAt))
+  const doneAgent = {
+    ...baseAgent,
+    status: 'completed',
+    model: raw.model || spec.model,
+    completedAt,
+    duration_ms: durationMs,
+  }
+  onStatus?.(doneAgent)
+
+  return {
+    agent: doneAgent,
+    reply: {
+      role: spec.role,
+      content: raw.summary || '',
+      agent_id: id,
+      path: spec.path,
+      status: 'completed',
+      model: doneAgent.model,
+      effort: spec.effort,
+      duration_ms: durationMs,
+    },
+    changes: Array.isArray(raw.changes) ? raw.changes : [],
+    followup: raw.followup || null,
+  }
+}
+
+async function executeLocalOrchestration({
+  bridgeClient,
+  orchestrationMode, // 'parallel' | 'pipeline'
+  overallPrompt,
+  subagents,
+  files,
+  followup,
+  synthesize,
+  synthesisEffort,
+  model,
+  signal,
+  jobTimeoutMs,
+  idleTimeoutMs,
+  onAgent,
+  onProgress,
+}) {
+  const results = []
+  let currentFiles = Array.isArray(files) ? files.map(f => ({ ...f })) : []
+
+  if (orchestrationMode === 'pipeline') {
+    onProgress?.(`本地流水线调度：共 ${subagents.length} 个阶段顺序执行`)
+    const priorOutputs = []
+    for (let i = 0; i < subagents.length; i++) {
+      signal?.throwIfAborted()
+      const spec = subagents[i]
+      onProgress?.(`阶段 ${i + 1}/${subagents.length}：${spec.role}（effort: ${spec.effort}）`)
+
+      const parts = [
+        `You are stage ${i + 1} of ${subagents.length} in a local orchestrated pipeline. Role: ${spec.role}.`,
+        `Overall user goal: ${overallPrompt}`,
+        `Your specific stage task: ${spec.prompt}`,
+      ]
+      if (priorOutputs.length > 0) {
+        parts.push('\n[Previous Stage Outputs]')
+        for (const p of priorOutputs) {
+          parts.push(`### Stage: ${p.role} (effort: ${p.effort})\n${p.content.slice(0, 6000)}`)
+        }
+      }
+      parts.push('\nAnswer thoroughly in the user\'s language without omitting key details.')
+
+      const out = await runSingleSubagent({
+        bridgeClient,
+        spec,
+        fullPrompt: parts.join('\n').slice(0, 32000),
+        files: currentFiles,
+        followup: i === 0 ? followup : undefined,
+        signal,
+        jobTimeoutMs,
+        idleTimeoutMs,
+        onStatus: onAgent,
+        onProgress,
+      })
+      results.push(out)
+      priorOutputs.push({ role: spec.role, effort: spec.effort, content: out.reply.content })
+
+      // Propagate proposed file changes forward into the next pipeline stage
+      if (out.changes.length > 0) {
+        const map = new Map(currentFiles.map(f => [f.name, f.content]))
+        for (const ch of out.changes) map.set(ch.name, ch.content)
+        currentFiles = [...map.entries()].map(([name, content]) => ({ name, content }))
+      }
+    }
+  } else {
+    // parallel fan-out
+    const desc = subagents.map(s => `${s.role}(${s.effort})`).join('、')
+    onProgress?.(`本地并行调度：同时派发 ${subagents.length} 个子代理 [${desc}]`)
+
+    const settled = await Promise.all(subagents.map((spec, idx) => {
+      const prompt = [
+        `You are an independent specialist subagent. Role: ${spec.role}.`,
+        `Overall user request: ${overallPrompt}`,
+        `Your dedicated task: ${spec.prompt}`,
+        'Provide your complete, evidence-backed analysis directly in the user\'s language.',
+      ].join('\n').slice(0, 32000)
+
+      return runSingleSubagent({
+        bridgeClient,
+        spec,
+        fullPrompt: prompt,
+        files,
+        // Only attach upstream followup to first branch to avoid bridge single-use chain conflicts
+        followup: idx === 0 ? followup : undefined,
+        signal,
+        jobTimeoutMs,
+        idleTimeoutMs,
+        onStatus: onAgent,
+        onProgress,
+      })
+    }))
+    results.push(...settled)
+  }
+
+  // Merge file changes (last writer wins per filename)
+  const mergedChangeMap = new Map()
+  for (const r of results) {
+    for (const ch of r.changes) {
+      mergedChangeMap.set(ch.name, ch.content)
+    }
+  }
+  const mergedChanges = [...mergedChangeMap.entries()].map(([name, content]) => ({ name, content }))
+  const diffs = buildDiffsForChanges(files, mergedChanges)
+
+  const agents = results.map(r => r.agent)
+  const subagentReplies = results.map(r => r.reply)
+  let latestFollowup = results.map(r => r.followup).filter(Boolean).pop() || null
+
+  // Optional low-effort synthesis pass to consolidate parallel branches
+  let consolidatedSummary = ''
+  if (synthesize && results.length > 1) {
+    onProgress?.(`正在汇总 ${results.length} 个子代理结论（effort: ${synthesisEffort}）`)
+    const synthPrompt = [
+      `Consolidate the independent outputs from ${results.length} specialist subagents into a concise, actionable final synthesis in the user's language.`,
+      `Original user request: ${overallPrompt}`,
+      '',
+      ...subagentReplies.map(r => `### ${r.role} (effort: ${r.effort})\n${r.content.slice(0, 6000)}`),
+      '',
+      'Highlight consensus, key disagreements, and clear next actions.',
+    ].join('\n').slice(0, 32000)
+
+    try {
+      const synthRaw = await bridgeClient.delegateStream({
+        prompt: synthPrompt,
+        count: 1,
+        model,
+        effort: synthesisEffort,
+        mode: 'readonly',
+        files: [],
+      }, { signal, jobTimeoutMs, idleTimeoutMs })
+      consolidatedSummary = synthRaw.summary || ''
+      if (synthRaw.followup) latestFollowup = synthRaw.followup
+    } catch {
+      // If synthesis fails, still deliver all raw subagent replies gracefully
+      consolidatedSummary = subagentReplies.map(r => `### ${r.role} (${r.effort})\n${r.content}`).join('\n\n')
+    }
+  } else if (results.length === 1) {
+    consolidatedSummary = subagentReplies[0].content
+  } else {
+    consolidatedSummary = subagentReplies.map(r => `### ${r.role} (${r.effort})\n${r.content}`).join('\n\n')
+  }
+
+  const rawCombinedSummary = subagentReplies
+    .map(r => `### [Subagent: ${r.role}]\n${r.content}`)
+    .join('\n\n') + `\n\n### [Summary]\n${consolidatedSummary}`
+
+  return {
+    summary: rawCombinedSummary,
+    consolidated_summary: consolidatedSummary,
+    subagent_replies: subagentReplies,
+    changes: mergedChanges,
+    diffs,
+    followup: latestFollowup,
+    agents,
+    model,
+    requestedEffort: subagents.map(s => s.effort).join('/'),
+    strategy: orchestrationMode,
+  }
+}
+
+module.exports = {
+  VALID_STRATEGIES,
+  parseInlineSubagents,
+  normalizeSubagents,
+  shouldUseLocalOrchestrator,
+  executeLocalOrchestration,
+}

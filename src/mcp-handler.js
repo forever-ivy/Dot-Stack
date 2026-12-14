@@ -1,6 +1,6 @@
 'use strict'
 
-const { VALID_EFFORTS, VALID_MODES, VALID_SETTING_MODES } = require('./config')
+const { VALID_EFFORTS, VALID_MODES, VALID_SETTING_MODES, VALID_STRATEGIES } = require('./config')
 const pkg = require('../package.json')
 
 const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-11-25', '2025-03-26']
@@ -42,6 +42,37 @@ function buildToolDefinitions(settingsStore) {
             description: `Reasoning effort level. Omit to use panel effort (${s.default_effort}).`,
           },
           mode: { type: 'string', enum: VALID_MODES },
+          strategy: {
+            type: 'string',
+            enum: VALID_STRATEGIES,
+            description: 'Execution strategy: "auto" (default), "cloud" (single session), "parallel" (local fan-out with per-subagent effort), or "pipeline" (sequential stages passing outputs forward).',
+          },
+          subagents: {
+            type: 'array',
+            maxItems: 4,
+            description: 'Optional per-subagent specs with individual effort levels (triggers local orchestrator so every subagent effort is hard-enforced and raw replies are preserved).',
+            items: {
+              type: 'object',
+              required: ['prompt'],
+              additionalProperties: false,
+              properties: {
+                role: { type: 'string' },
+                prompt: { type: 'string' },
+                effort: { type: 'string', enum: VALID_EFFORTS },
+                mode: { type: 'string', enum: VALID_MODES },
+                model: { type: 'string' },
+              },
+            },
+          },
+          synthesize: {
+            type: 'boolean',
+            description: 'In parallel local orchestration, whether to run a lightweight synthesis pass after all subagents finish.',
+          },
+          synthesis_effort: {
+            type: 'string',
+            enum: VALID_EFFORTS,
+            description: 'Effort level for the final synthesis pass (default: "low").',
+          },
           session: {
             type: 'string',
             description: 'Optional short conversation/project identifier so Dot-Stack automatically routes follow-ups to the right original conversation.',
@@ -159,6 +190,16 @@ function buildToolDefinitions(settingsStore) {
             type: 'boolean',
             description: 'Automatically match and continue the right original conversation based on session tag, attached files, or continuation cues.',
           },
+          default_strategy: {
+            type: 'string',
+            enum: VALID_STRATEGIES,
+            description: 'Default orchestration strategy: auto, cloud, parallel, or pipeline.',
+          },
+          synthesis_effort: {
+            type: 'string',
+            enum: VALID_EFFORTS,
+            description: 'Effort level used by the local orchestrator final synthesis step.',
+          },
           reset: { type: 'boolean', description: 'Set true to restore default settings.' },
         },
       },
@@ -228,6 +269,7 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore }) {
               count: formatted.count,
               model: formatted.model,
               mode: formatted.mode,
+              strategy: formatted.strategy,
               parent_followup: formatted.parent_followup,
               matched_session_reason: formatted.matched_session_reason,
               hint: 'Call dot_job with job_id and wait_seconds=20 to wait cleanly for completion and receive subagent_replies + summary.',

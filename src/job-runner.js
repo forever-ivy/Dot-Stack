@@ -2,7 +2,7 @@
 
 const { EventEmitter } = require('node:events')
 const { randomUUID } = require('node:crypto')
-const { VALID_EFFORTS, VALID_MODES, clampEffortToCap } = require('./config')
+const { VALID_EFFORTS, VALID_MODES, VALID_STRATEGIES, clampEffortToCap } = require('./config')
 const { buildDiffsForChanges } = require('./diff')
 const { decoratePromptForSubagentReplies, parseSubagentReplies } = require('./subagent-parser')
 const {
@@ -12,6 +12,12 @@ const {
   advanceStaleFollowup,
   buildLocalHistoryRecap,
 } = require('./router')
+const {
+  parseInlineSubagents,
+  normalizeSubagents,
+  shouldUseLocalOrchestrator,
+  executeLocalOrchestration,
+} = require('./orchestrator')
 
 class JobRunner extends EventEmitter {
   constructor({ bridgeClient, jobStore, settingsStore }) {
@@ -121,6 +127,56 @@ class JobRunner extends EventEmitter {
       }
     }
 
+    const strategy = rawArgs.strategy !== undefined ? String(rawArgs.strategy).trim() : 'auto'
+    if (!VALID_STRATEGIES.includes(strategy)) {
+      throw new Error(`strategy must be one of: ${VALID_STRATEGIES.join(', ')}`)
+    }
+
+    const rawSubagents = Array.isArray(rawArgs.subagents) && rawArgs.subagents.length > 0
+      ? rawArgs.subagents
+      : parseInlineSubagents(prompt)
+
+    const subagents = normalizeSubagents(rawSubagents, {
+      defaultEffort: appliedEffort,
+      maxEffort: settings.max_effort,
+      defaultModel: model,
+      defaultMode: mode,
+      hasFiles: files.length > 0,
+    })
+
+    const orchDecision = shouldUseLocalOrchestrator({
+      strategy,
+      subagents,
+      defaultStrategy: settings.default_strategy,
+    })
+
+    // If user explicitly chose parallel/pipeline without subagents array, auto-split count into N equal roles
+    let finalSubagents = subagents
+    if (orchDecision.useLocal && (!finalSubagents || finalSubagents.length === 0)) {
+      finalSubagents = Array.from({ length: count }, (_, i) => ({
+        index: i,
+        role: orchDecision.mode === 'pipeline' ? `stage_${i + 1}` : `agent_${i + 1}`,
+        slug: orchDecision.mode === 'pipeline' ? `stage_${i + 1}` : `agent_${i + 1}`,
+        path: `/root/${orchDecision.mode === 'pipeline' ? `stage_${i + 1}` : `agent_${i + 1}`}`,
+        prompt: `Handle perspective #${i + 1} of ${count} for the overall task.`,
+        requestedEffort: appliedEffort,
+        effort: appliedEffort,
+        effortClamped: effortClamped,
+        model,
+        mode,
+      }))
+    }
+
+    const effectiveCount = finalSubagents ? finalSubagents.length : count
+    const synthesize = rawArgs.synthesize !== undefined
+      ? Boolean(rawArgs.synthesize)
+      : (orchDecision.mode === 'parallel')
+    const synthReq = rawArgs.synthesis_effort || settings.synthesis_effort || 'low'
+    const synthesisEffort = clampEffortToCap(
+      VALID_EFFORTS.includes(synthReq) ? synthReq : 'low',
+      settings.max_effort,
+    ).applied
+
     const includeFullContent = rawArgs.include_full_content !== undefined ? Boolean(rawArgs.include_full_content) : true
     const structuredReplies = usePanelOverride
       ? Boolean(settings.structured_subagent_replies)
@@ -130,13 +186,18 @@ class JobRunner extends EventEmitter {
 
     return {
       prompt,
-      count,
+      count: effectiveCount,
       mode,
       model,
       requestedEffort,
       appliedEffort,
       effortClamped,
       panelOverridden: usePanelOverride,
+      strategy: orchDecision.mode,
+      useLocalOrchestrator: orchDecision.useLocal,
+      subagents: finalSubagents,
+      synthesize,
+      synthesisEffort,
       session,
       matchedSessionReason,
       files,
@@ -174,10 +235,14 @@ class JobRunner extends EventEmitter {
       args: {
         count: norm.count,
         model: norm.model,
-        effort: norm.appliedEffort,
+        effort: norm.subagents && norm.useLocalOrchestrator
+          ? [...new Set(norm.subagents.map(s => s.effort))].join('/')
+          : norm.appliedEffort,
         requestedEffort: norm.requestedEffort,
         effortClamped: norm.effortClamped,
         panelOverridden: norm.panelOverridden,
+        strategy: norm.strategy,
+        subagentsMeta: norm.subagents ? norm.subagents.map(s => ({ role: s.role, effort: s.effort, mode: s.mode })) : null,
         mode: norm.mode,
         session: norm.session,
         matchedSessionReason: norm.matchedSessionReason,
@@ -201,6 +266,76 @@ class JobRunner extends EventEmitter {
     this.activeControllers.set(jobId, controller)
 
     const agentMap = new Map()
+
+    // Branch A: Local Orchestrator (per-subagent effort, parallel fan-out or sequential pipeline)
+    if (norm.useLocalOrchestrator && norm.subagents && norm.subagents.length > 0) {
+      try {
+        const orchestrated = await executeLocalOrchestration({
+          bridgeClient: this.bridgeClient,
+          orchestrationMode: norm.strategy === 'pipeline' ? 'pipeline' : 'parallel',
+          overallPrompt: norm.prompt,
+          subagents: norm.subagents,
+          files: norm.files,
+          followup: norm.followup,
+          synthesize: norm.synthesize,
+          synthesisEffort: norm.synthesisEffort,
+          model: norm.model,
+          signal: controller.signal,
+          jobTimeoutMs: norm.settings.job_timeout_ms,
+          idleTimeoutMs: norm.settings.idle_timeout_ms,
+          onAgent: agent => {
+            const job = this.jobStore.get(jobId)
+            if (!job || job.status !== 'running') return
+            job.lastEventAt = new Date().toISOString()
+            agentMap.set(agent.id, agent)
+            job.agents = [...agentMap.values()]
+            this.jobStore.save()
+            this._emit('job_agent', { job_id: jobId, agent, agents: job.agents })
+          },
+          onProgress: text => {
+            const job = this.jobStore.get(jobId)
+            if (!job || job.status !== 'running') return
+            const ts = new Date().toISOString()
+            job.lastEventAt = ts
+            job.progress = [...(job.progress || []), { ts, text }].slice(-40)
+            this.jobStore.save()
+            this._emit('job_progress', { job_id: jobId, ts, text })
+          },
+        })
+
+        const updated = this.jobStore.update(jobId, {
+          status: 'done',
+          agents: orchestrated.agents,
+          result: orchestrated,
+          lastEventAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+        })
+        if (updated) this._emit('job_done', this.formatJob(updated))
+      } catch (err) {
+        const current = this.jobStore.get(jobId)
+        if (!current) return
+        if (current.status === 'cancelled' || err?.code === 'ABORT_ERR') {
+          const updated = this.jobStore.update(jobId, {
+            status: 'cancelled',
+            error: current.error || 'cancelled by user',
+            finishedAt: current.finishedAt || new Date().toISOString(),
+          })
+          if (updated) this._emit('job_cancelled', this.formatJob(updated))
+        } else {
+          const updated = this.jobStore.update(jobId, {
+            status: 'error',
+            error: err?.message || String(err),
+            finishedAt: new Date().toISOString(),
+          })
+          if (updated) this._emit('job_error', this.formatJob(updated))
+        }
+      } finally {
+        this.activeControllers.delete(jobId)
+      }
+      return
+    }
+
+    // Branch B: Standard single-session cloud delegation
     const bridgePrompt = decoratePromptForSubagentReplies(norm.prompt, {
       enabled: norm.structuredReplies,
       count: norm.count,
@@ -446,6 +581,8 @@ class JobRunner extends EventEmitter {
       requested_effort: job.args?.requestedEffort || job.args?.effort || null,
       effort_clamped: Boolean(job.args?.effortClamped),
       panel_overridden: Boolean(job.args?.panelOverridden),
+      strategy: job.args?.strategy || 'cloud',
+      subagents_meta: job.args?.subagentsMeta || null,
       count: job.args?.count || null,
       mode: job.args?.mode || 'readonly',
       session: job.args?.session || null,

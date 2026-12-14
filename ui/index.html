@@ -9,73 +9,51 @@
 <body>
   <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
 
-  <div class="app-shell">
-    <!-- Left Rail (Fixed on Wide Desktop, Slide-over Drawer on Side Pane) -->
+  <div class="app-shell" id="appShell">
+    <!-- Left Navigation Sidebar (Stitch Monochrome Rail) -->
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-top">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-              <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8"/>
-              <circle cx="12" cy="12" r="3" fill="currentColor"/>
-            </svg>
-          </span>
-          <span class="brand-name">Dot-Stack</span>
-          <button class="close-btn drawer-close" id="closeDrawerBtn" type="button" aria-label="收起侧栏">✕</button>
+        <div class="sidebar-ctrl-row">
+          <button class="icon-btn" id="collapseSidebarBtn" type="button" aria-label="收起侧边栏">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+          </button>
         </div>
 
-        <button class="sidebar-action" id="openGuideBtn" type="button">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-          <span>接入与提示词</span>
-        </button>
+        <nav class="history-nav" aria-label="历史任务">
+          <div class="history-header">
+            <span class="label-sm muted">历史任务</span>
+            <select id="statusFilter" class="ghost-select" aria-label="状态筛选">
+              <option value="all">全部</option>
+              <option value="running">运行中</option>
+              <option value="done">已完成</option>
+              <option value="error">失败</option>
+            </select>
+          </div>
+          <ul class="job-list" id="jobList">
+            <li class="empty-sidebar">暂无任务</li>
+          </ul>
+        </nav>
       </div>
 
-      <div class="sidebar-heading">
-        <span>历史任务</span>
-        <select id="statusFilter" class="inline-select" aria-label="状态筛选">
-          <option value="all">全部</option>
-          <option value="running">进行中</option>
-          <option value="done">已完成</option>
-          <option value="error">失败</option>
-        </select>
-      </div>
-
-      <div class="job-list" id="jobList">
-        <div class="empty-sidebar">暂无任务</div>
-      </div>
-
-      <div class="sidebar-footer" id="sidebarHealth">
-        <span class="dot" id="bridgeDot"></span>
-        <span id="bridgeBadge">连接中</span>
-        <span class="footer-right" id="concurrencyBadge">0/2</span>
-      </div>
+      <footer class="sidebar-footer">
+        <span class="status-dot" id="bridgeDot"></span>
+        <span class="label-sm" id="bridgeBadge">在线</span>
+        <span class="mono-sm muted footer-right" id="concurrencyBadge">0/2</span>
+      </footer>
     </aside>
 
-    <!-- Main Surface -->
+    <!-- Main Workspace Area -->
     <div class="main-col">
-      <!-- Compact Side-Pane Header (Shown on <= 900px) -->
-      <div class="pane-header">
-        <div class="pane-brand">
-          <button class="menu-btn" id="openDrawerBtn" type="button" aria-label="历史任务">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
-          </button>
-          <span class="pane-title">Dot-Stack</span>
-          <span class="dot" id="paneBridgeDot"></span>
-          <span class="pane-conc" id="paneConc">0/2</span>
-        </div>
-        <div class="pane-actions">
-          <button class="ghost-btn" id="paneGuideBtn" type="button">接入</button>
-          <button class="ghost-btn" id="paneSettingsBtn" type="button">设置</button>
-          <button class="ghost-btn" id="paneDebugBtn" type="button">调试</button>
-        </div>
-      </div>
-
-      <!-- Clean Parameter Control Bar -->
+      <!-- Top Control Header (56px, borderless Stitch style) -->
       <header class="topbar">
-        <div class="controls-row">
-          <select id="defaultEffortSelect" class="pill-select" aria-label="Effort"></select>
+        <div class="topbar-left">
+          <button class="icon-btn expand-sidebar-btn" id="expandSidebarBtn" type="button" aria-label="展开侧边栏">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+          </button>
 
-          <select id="defaultCountSelect" class="pill-select" aria-label="子代理数">
+          <select id="defaultEffortSelect" class="header-select" aria-label="Effort"></select>
+
+          <select id="defaultCountSelect" class="header-select" aria-label="子代理数">
             <option value="auto">自动代理</option>
             <option value="1">1 代理</option>
             <option value="2">2 代理</option>
@@ -83,23 +61,37 @@
             <option value="4">4 代理</option>
           </select>
 
-          <select id="defaultModeSelect" class="pill-select" aria-label="模式">
+          <select id="defaultModeSelect" class="header-select" aria-label="模式">
             <option value="workspace_write">Diff</option>
             <option value="readonly">只读</option>
             <option value="auto">自动</option>
           </select>
         </div>
 
-        <div class="topbar-actions desktop-only">
-          <button class="ghost-btn" id="toggleSettingsBtn" type="button">设置</button>
-          <button class="ghost-btn" id="openDebugBtn" type="button">调试</button>
+        <div class="topbar-right">
+          <button class="tertiary-btn" id="openGuideBtn" type="button">接入</button>
+          <button class="tertiary-btn" id="toggleSettingsBtn" type="button">设置</button>
+          <button class="tertiary-btn" id="openDebugBtn" type="button">调试</button>
         </div>
       </header>
 
-      <!-- Collapsible Settings Panel -->
+      <!-- Collapsible Settings Bar -->
       <section class="settings-panel" id="settingsBar" hidden>
         <div class="settings-inner">
           <div class="settings-grid">
+            <label class="field">
+              <span>调度方式</span>
+              <select id="defaultStrategySelect" class="field-input">
+                <option value="auto">自动</option>
+                <option value="cloud">云端单会话</option>
+                <option value="parallel">本地并行分档</option>
+                <option value="pipeline">本地流水线</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>汇总 Effort</span>
+              <select id="synthesisEffortSelect" class="field-input"></select>
+            </label>
             <label class="field">
               <span>模型</span>
               <select id="defaultModelSelect" class="field-input"></select>
@@ -110,15 +102,15 @@
             </label>
             <label class="field">
               <span>并发上限</span>
-              <input id="maxConcurrencyInput" class="field-input" type="number" min="1" max="8" />
+              <input id="maxConcurrencyInput" class="field-input mono" type="number" min="1" max="8" />
             </label>
             <label class="field">
               <span>总超时 (秒)</span>
-              <input id="jobTimeoutInput" class="field-input" type="number" min="10" max="3600" />
+              <input id="jobTimeoutInput" class="field-input mono" type="number" min="10" max="3600" />
             </label>
             <label class="field">
               <span>静默超时 (秒)</span>
-              <input id="idleTimeoutInput" class="field-input" type="number" min="10" max="3600" />
+              <input id="idleTimeoutInput" class="field-input mono" type="number" min="10" max="3600" />
             </label>
           </div>
 
@@ -135,84 +127,84 @@
               <input type="checkbox" id="autoFollowCheck" checked />
               <span>自动跟随新任务</span>
             </label>
-            <button class="text-btn" id="resetSettingsBtn" type="button">恢复默认</button>
+            <button class="tertiary-btn reset-btn" id="resetSettingsBtn" type="button">恢复默认</button>
           </div>
         </div>
       </section>
 
-      <!-- Scrollable Editorial Canvas -->
+      <!-- Main Editorial Reading Canvas -->
       <main class="canvas">
+        <!-- Empty State -->
         <section class="empty-canvas" id="waitingView">
-          <h2>等待任务</h2>
-          <p>在 ChatGPT 或 Antigravity 中提问，此处自动实时展示各子代理回复。</p>
+          <h2 class="headline-md">等待任务</h2>
+          <p class="body-md muted">在 ChatGPT 或 Antigravity 中提问，此处自动实时展示各子代理独立回复。</p>
           <div class="empty-actions">
-            <button class="primary-btn" id="waitingGuideBtn" type="button">接入与提示词</button>
-            <button class="secondary-btn" id="waitingDebugBtn" type="button">手动调试</button>
+            <button class="elevated-btn" id="waitingGuideBtn" type="button">接入与提示词</button>
+            <button class="tertiary-btn" id="waitingDebugBtn" type="button">手动调试</button>
           </div>
         </section>
 
-        <article class="doc-wrap" id="inspectorView" hidden>
-          <header class="doc-header">
-            <h1 class="doc-title" id="detailPrompt"></h1>
-            <div class="doc-meta-row">
-              <div class="doc-meta" id="detailMetaLine"></div>
-              <div class="doc-actions">
-                <button class="danger-btn" id="cancelJobBtn" type="button" hidden>取消</button>
-                <button class="secondary-btn" id="copyFollowupBtn" type="button" hidden>复制续接</button>
-              </div>
+        <!-- Active Task Reading View -->
+        <div class="doc-container" id="inspectorView" hidden>
+          <!-- Task Prompt Header -->
+          <section class="prompt-header">
+            <div class="prompt-title-col">
+              <h1 class="headline-lg" id="detailPrompt"></h1>
+              <div class="prompt-meta" id="detailMetaLine"></div>
             </div>
-          </header>
+            <div class="prompt-actions">
+              <button class="elevated-btn danger-outline" id="cancelJobBtn" type="button" hidden>取消</button>
+              <button class="elevated-btn" id="copyFollowupBtn" type="button" hidden>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                <span id="copyFollowupLabel">复制续接</span>
+              </button>
+            </div>
+          </section>
 
           <div class="error-callout" id="detailError" hidden></div>
 
-          <!-- Subagent Replies -->
-          <section class="doc-section" id="subagentsCard">
-            <div class="section-label">
-              <span>子代理回复</span>
-              <span class="section-count" id="subagentsCountHint"></span>
-            </div>
-            <div class="agents-grid" id="subagentsGrid">
-              <div class="placeholder-text">正在拉起子代理…</div>
-            </div>
-          </section>
+          <!-- Sub-Agent Cards -->
+          <section class="agents-stack" id="subagentsGrid"></section>
 
           <!-- Consolidated Summary -->
-          <section class="doc-section" id="summaryCard" hidden>
+          <section class="summary-section" id="summaryCard" hidden>
             <div class="section-bar">
-              <div class="section-label">汇总</div>
+              <span class="label-lg muted">综合汇总</span>
               <div class="section-actions">
-                <button class="text-btn" id="toggleRawSummaryBtn" type="button">原文</button>
-                <button class="text-btn" id="copySummaryBtn" type="button">复制</button>
+                <button class="tertiary-btn sm" id="toggleRawSummaryBtn" type="button">原文</button>
+                <button class="tertiary-btn sm" id="copySummaryBtn" type="button">复制</button>
               </div>
             </div>
-            <div class="summary-card markdown-body" id="summaryBody"></div>
+            <article class="elevated-card">
+              <div class="markdown-body" id="summaryBody"></div>
+            </article>
           </section>
 
-          <!-- Live Progress -->
-          <section class="doc-section" id="progressCard" hidden>
-            <div class="section-label">进度</div>
+          <!-- Coordinator / Scheduler Progress -->
+          <section class="progress-section" id="progressCard" hidden>
+            <span class="label-lg muted">调度进度</span>
             <ol class="timeline" id="progressList"></ol>
           </section>
 
           <!-- Unified Diffs -->
-          <section class="doc-section" id="diffsCard" hidden>
+          <section class="diffs-section" id="diffsCard" hidden>
             <div class="section-bar">
-              <div class="section-label">代码改动</div>
-              <button class="text-btn" id="copyApplyCmdBtn" type="button">复制 apply</button>
+              <span class="label-lg muted">代码改动</span>
+              <button class="tertiary-btn sm" id="copyApplyCmdBtn" type="button">复制 apply</button>
             </div>
             <div id="diffsContainer"></div>
           </section>
-        </article>
+        </div>
       </main>
     </div>
   </div>
 
-  <!-- Modal: Setup & Relay Prompt -->
+  <!-- Modal: Integration & Relay Prompt -->
   <div class="modal-backdrop" id="guideModal" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="guideModalTitle">
       <div class="modal-head">
-        <h3 id="guideModalTitle">接入与传话提示词</h3>
-        <button class="close-btn" id="closeGuideBtn" type="button" aria-label="关闭">✕</button>
+        <h3 class="title-md" id="guideModalTitle">接入与传话提示词</h3>
+        <button class="icon-btn" id="closeGuideBtn" type="button" aria-label="关闭">✕</button>
       </div>
       <div class="tabs" id="guideTabs">
         <button class="tab active" data-tab="prompt" type="button">传话提示词</button>
@@ -222,19 +214,19 @@
       <div class="modal-body">
         <div class="tab-panel" id="tab-prompt">
           <div class="copy-row">
-            <button class="primary-btn" data-copy-target="relayPromptCode" type="button">复制提示词</button>
+            <button class="elevated-btn" data-copy-target="relayPromptCode" type="button">复制提示词</button>
           </div>
           <pre class="code-block"><code id="relayPromptCode"></code></pre>
         </div>
         <div class="tab-panel" id="tab-antigravity" hidden>
           <div class="copy-row">
-            <button class="primary-btn" data-copy-target="agMcpCode" type="button">复制配置</button>
+            <button class="elevated-btn" data-copy-target="agMcpCode" type="button">复制配置</button>
           </div>
           <pre class="code-block"><code id="agMcpCode"></code></pre>
         </div>
         <div class="tab-panel" id="tab-chatgpt" hidden>
           <div class="copy-row">
-            <button class="primary-btn" data-copy-target="chatgptSetupCode" type="button">复制步骤</button>
+            <button class="elevated-btn" data-copy-target="chatgptSetupCode" type="button">复制步骤</button>
           </div>
           <pre class="code-block"><code id="chatgptSetupCode"></code></pre>
         </div>
@@ -242,33 +234,52 @@
     </div>
   </div>
 
-  <!-- Modal: Manual Debug -->
+  <!-- Modal: Manual Debug & Per-Subagent Effort Scheduler -->
   <div class="modal-backdrop" id="debugModal" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="debugModalTitle">
       <div class="modal-head">
-        <h3 id="debugModalTitle">手动调试</h3>
-        <button class="close-btn" id="closeDebugBtn" type="button" aria-label="关闭">✕</button>
+        <h3 class="title-md" id="debugModalTitle">手动调试与分档调度</h3>
+        <button class="icon-btn" id="closeDebugBtn" type="button" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body">
         <form id="submitForm" class="debug-form">
-          <textarea id="taskPrompt" rows="4" placeholder="输入测试内容（Cmd/Ctrl + Enter 发送）"></textarea>
+          <textarea id="taskPrompt" rows="3" placeholder="总任务描述（支持拖拽文本文件，Cmd/Ctrl + Enter 发送）"></textarea>
           <div class="attached-files" id="filePills" hidden></div>
+
+          <!-- Optional Per-Subagent Effort Rows (Plan A) -->
+          <div class="subagent-builder">
+            <div class="builder-head">
+              <span class="label-sm muted">按子代理单独指定 Effort（可选）</span>
+              <div class="builder-actions">
+                <select id="taskStrategy" class="field-input sm-select">
+                  <option value="auto">调度：自动</option>
+                  <option value="parallel">并行 + 汇总</option>
+                  <option value="pipeline">流水线串行</option>
+                  <option value="cloud">云端单会话</option>
+                </select>
+                <button class="tertiary-btn sm" id="addSubagentRowBtn" type="button">+ 添加子代理</button>
+              </div>
+            </div>
+            <div class="subagent-rows" id="subagentRows"></div>
+          </div>
+
           <div class="debug-bar">
             <div class="debug-controls">
-              <label class="secondary-btn file-btn" for="fileInput" id="fileStats">附件</label>
+              <label class="elevated-btn file-btn" for="fileInput" id="fileStats">附件</label>
               <input id="fileInput" type="file" multiple hidden />
-              <select id="taskEffort" class="pill-select"></select>
-              <select id="taskCount" class="pill-select">
+              <select id="taskEffort" class="field-input sm-select"></select>
+              <select id="taskCount" class="field-input sm-select">
+                <option value="auto">自动代理</option>
                 <option value="1">1 代理</option>
                 <option value="2">2 代理</option>
                 <option value="3">3 代理</option>
                 <option value="4">4 代理</option>
               </select>
-              <select id="taskMode" class="pill-select">
-                <option value="readonly">只读</option>
+              <select id="taskMode" class="field-input sm-select">
                 <option value="workspace_write">Diff</option>
+                <option value="readonly">只读</option>
               </select>
-              <select id="taskModel" class="pill-select"></select>
+              <select id="taskModel" class="field-input sm-select"></select>
             </div>
             <button class="primary-btn" id="submitBtn" type="submit">发送</button>
           </div>

@@ -1,7 +1,7 @@
 'use strict'
 
 const fs = require('node:fs')
-const { VALID_EFFORTS, VALID_SETTING_MODES, atomicWriteJson } = require('./config')
+const { VALID_EFFORTS, VALID_SETTING_MODES, VALID_STRATEGIES, atomicWriteJson } = require('./config')
 
 class SettingsStore {
   constructor(filePath, defaults) {
@@ -101,6 +101,18 @@ class SettingsStore {
         throw new Error('auto_match_session must be a boolean')
       }
       next.auto_match_session = patch.auto_match_session
+    }
+    if (patch.default_strategy !== undefined) {
+      if (!VALID_STRATEGIES.includes(patch.default_strategy)) {
+        throw new Error(`default_strategy must be one of: ${VALID_STRATEGIES.join(', ')}`)
+      }
+      next.default_strategy = patch.default_strategy
+    }
+    if (patch.synthesis_effort !== undefined) {
+      if (!VALID_EFFORTS.includes(patch.synthesis_effort)) {
+        throw new Error(`synthesis_effort must be one of: ${VALID_EFFORTS.join(', ')}`)
+      }
+      next.synthesis_effort = patch.synthesis_effort
     }
     return next
   }

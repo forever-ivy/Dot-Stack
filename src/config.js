@@ -7,6 +7,7 @@ const path = require('node:path')
 const VALID_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
 const VALID_MODES = ['readonly', 'workspace_write']
 const VALID_SETTING_MODES = ['auto', 'readonly', 'workspace_write']
+const VALID_STRATEGIES = ['auto', 'cloud', 'parallel', 'pipeline']
 const EFFORT_RANK = Object.fromEntries(VALID_EFFORTS.map((e, i) => [e, i]))
 
 function expandHome(p) {
@@ -127,6 +128,8 @@ function loadConfig(overrides = {}) {
       structured_subagent_replies: overrides.structuredSubagentReplies ?? parseBoolOpt(env.DOT_STRUCTURED_REPLIES, true),
       panel_override: overrides.panelOverride ?? parseBoolOpt(env.DOT_PANEL_OVERRIDE, true),
       auto_match_session: overrides.autoMatchSession ?? parseBoolOpt(env.DOT_AUTO_MATCH_SESSION, true),
+      default_strategy: VALID_STRATEGIES.includes(overrides.defaultStrategy || env.DOT_DEFAULT_STRATEGY) ? (overrides.defaultStrategy || env.DOT_DEFAULT_STRATEGY) : 'auto',
+      synthesis_effort: normalizeEffort(overrides.synthesisEffort || env.DOT_SYNTHESIS_EFFORT, 'low'),
     },
   }
   return config
@@ -143,6 +146,7 @@ module.exports = {
   VALID_EFFORTS,
   VALID_MODES,
   VALID_SETTING_MODES,
+  VALID_STRATEGIES,
   EFFORT_RANK,
   expandHome,
   clampEffortToCap,
