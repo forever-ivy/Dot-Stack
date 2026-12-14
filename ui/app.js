@@ -165,10 +165,6 @@ function renderControls() {
   $('defaultCountSelect').value = String(s.default_count)
   $('defaultModeSelect').value = s.default_mode
 
-  const ovBtn = $('panelOverrideBtn')
-  ovBtn.classList.toggle('on', Boolean(s.panel_override))
-  ovBtn.setAttribute('aria-pressed', String(Boolean(s.panel_override)))
-
   const models = state.sys.models || [s.default_model]
   const defModelSel = $('defaultModelSelect')
   defModelSel.innerHTML = models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('')
@@ -537,9 +533,6 @@ function bindEvents() {
   $('defaultEffortSelect').addEventListener('change', e => patchSettings({ default_effort: e.target.value }))
   $('defaultCountSelect').addEventListener('change', e => patchSettings({ default_count: e.target.value === 'auto' ? 'auto' : Number(e.target.value) }))
   $('defaultModeSelect').addEventListener('change', e => patchSettings({ default_mode: e.target.value }))
-  $('panelOverrideBtn').addEventListener('click', () => {
-    patchSettings({ panel_override: !state.settings?.panel_override })
-  })
 
   $('defaultModelSelect').addEventListener('change', e => patchSettings({ default_model: e.target.value }))
   $('maxEffortSelect').addEventListener('change', e => patchSettings({ max_effort: e.target.value === 'none' ? null : e.target.value }))
