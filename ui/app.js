@@ -250,6 +250,9 @@ function renderControls() {
   $('idleTimeoutInput').value = String(Math.round(s.idle_timeout_ms / 1000))
   $('structuredRepliesCheck').checked = Boolean(s.structured_subagent_replies)
   $('autoMatchSessionCheck').checked = Boolean(s.auto_match_session)
+  if ($('antiDowngradeRetryCheck')) {
+    $('antiDowngradeRetryCheck').checked = s.anti_downgrade_retry !== false
+  }
 
   // Debug modal
   const taskEffort = $('taskEffort')
@@ -318,6 +321,8 @@ function renderSubagentCards(job) {
     cards.push({
       label: rep.path || `/root/${rep.role || 'subagent'}`,
       role: rep.role || '',
+      model: rep.model || null,
+      downgraded: Boolean(rep.downgraded),
       effort: rep.effort || job.effort,
       status: rep.status || 'completed',
       duration_ms: rep.duration_ms,
@@ -330,6 +335,8 @@ function renderSubagentCards(job) {
     cards.push({
       label: a.path || `/root/${a.role || a.id || 'subagent'}`,
       role: a.role || '',
+      model: a.model || null,
+      downgraded: Boolean(a.downgraded),
       effort: a.effort || job.effort,
       status: a.status || 'started',
       duration_ms: a.duration_ms,
@@ -359,6 +366,7 @@ function renderSubagentCards(job) {
             <h2 class="agent-path-title">${escapeHtml(c.label)}</h2>
           </div>
           <div class="agent-card-right">
+            ${c.downgraded && c.model ? `<span class="downgrade-pill">降级 ${escapeHtml(c.model)}</span>` : ''}
             ${c.effort ? `<span class="mono-pill">${escapeHtml(c.effort)}</span>` : ''}
             ${dur ? `<span class="mono-sm muted">${escapeHtml(dur)}</span>` : ''}
             ${c.content ? `<button class="tertiary-btn sm agent-copy-btn" data-idx="${idx}" type="button">复制</button>` : ''}
@@ -468,9 +476,14 @@ function renderInspector() {
     if (pr.media_probed && pr.media_probed.length > 0) parts.push('<span>含音画指标</span>')
   }
   if (job.applied) parts.push('<span>已落盘</span>')
+  if (job.model_downgrade?.downgraded) {
+    parts.push(`<span class="downgrade-pill">降级 ${escapeHtml(job.model_downgrade.to_model)} · 已熔断链</span>`)
+  } else if (job.model_downgrade?.recovered) {
+    parts.push(`<span>已换链恢复(${escapeHtml(job.model || '')})</span>`)
+  }
   if (job.matched_session_reason || job.parent_followup) {
-    if (job.matched_session_reason === 'recovered_local_recap') {
-      parts.push('<span>摘要续接</span>')
+    if (job.matched_session_reason === 'recovered_local_recap' || job.matched_session_reason === 'quarantined_clean_recap') {
+      parts.push('<span>干净摘要续接</span>')
     } else if (job.result?.reused_role_chains > 0) {
       parts.push(`<span>已续接(${job.result.reused_role_chains}/${job.count || job.result.reused_role_chains}原链)</span>`)
     } else {
@@ -485,6 +498,21 @@ function renderInspector() {
   const errEl = $('detailError')
   if (job.error) { errEl.hidden = false; errEl.textContent = job.error }
   else { errEl.hidden = true }
+
+  const dgEl = $('detailDowngradeWarn')
+  if (dgEl) {
+    if (job.model_downgrade?.downgraded) {
+      const dg = job.model_downgrade
+      const effs = (dg.effective_models || [dg.to_model]).join(', ')
+      dgEl.hidden = false
+      dgEl.textContent = `上游已将模型从 ${dg.requested_model} 降级至 ${effs}${dg.retried ? '（已自动换新链重试 1 次仍被降级）' : ''}。已自动熔断并丢弃该污染会话链，后续追问不会继承降智状态；建议切换出口节点或在 14326 同步新号。`
+    } else if (job.model_downgrade?.recovered) {
+      dgEl.hidden = false
+      dgEl.textContent = `上游首次请求曾降级至 ${job.model_downgrade.recovered_from}，Dot-Stack 已自动切断旧链并开启干净新线程恢复至 ${job.model || job.requested_model}。`
+    } else {
+      dgEl.hidden = true
+    }
+  }
 
   renderSubagentCards(job)
 
@@ -737,6 +765,9 @@ function bindEvents() {
   $('idleTimeoutInput').addEventListener('change', e => patchSettings({ idle_timeout_ms: Number(e.target.value) * 1000 }))
   $('structuredRepliesCheck').addEventListener('change', e => patchSettings({ structured_subagent_replies: e.target.checked }))
   $('autoMatchSessionCheck').addEventListener('change', e => patchSettings({ auto_match_session: e.target.checked }))
+  if ($('antiDowngradeRetryCheck')) {
+    $('antiDowngradeRetryCheck').addEventListener('change', e => patchSettings({ anti_downgrade_retry: e.target.checked }))
+  }
   $('autoFollowCheck').addEventListener('change', e => { state.autoFollow = e.target.checked })
   $('resetSettingsBtn').addEventListener('click', () => patchSettings({ reset: true }))
 

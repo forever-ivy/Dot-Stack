@@ -147,6 +147,10 @@
               <span>自动识别原对话</span>
             </label>
             <label class="check-row">
+              <input type="checkbox" id="antiDowngradeRetryCheck" checked />
+              <span>防降智自动换链重试</span>
+            </label>
+            <label class="check-row">
               <input type="checkbox" id="autoFollowCheck" checked />
               <span>自动跟随新任务</span>
             </label>
@@ -188,6 +192,7 @@
           </section>
 
           <div class="error-callout" id="detailError" hidden></div>
+          <div class="warn-callout" id="detailDowngradeWarn" hidden></div>
 
           <!-- Sub-Agent Cards -->
           <section class="agents-stack" id="subagentsGrid"></section>

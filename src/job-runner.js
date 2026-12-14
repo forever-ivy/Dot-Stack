@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { EventEmitter } = require('node:events')
 const { randomUUID } = require('node:crypto')
-const { VALID_EFFORTS, VALID_MODES, VALID_STRATEGIES, clampEffortToCap, effectiveTimeoutsForEffort } = require('./config')
+const { VALID_EFFORTS, VALID_MODES, VALID_STRATEGIES, clampEffortToCap, effectiveTimeoutsForEffort, detectModelDowngrade } = require('./config')
 const { buildDiffsForChanges } = require('./diff')
 const { decoratePromptForSubagentReplies, parseSubagentReplies } = require('./subagent-parser')
 const {
@@ -199,6 +199,7 @@ class JobRunner extends EventEmitter {
     const allJobs = Object.values(this.jobStore.jobs || {})
 
     let parentJob = null
+    let quarantinedRecapAnchor = null
     if (followup !== undefined) {
       if (!followup.startsWith('dot_')) {
         throw new Error('followup must be a dot_<uuid> chain id returned by a previous job')
@@ -220,12 +221,19 @@ class JobRunner extends EventEmitter {
         jobs: allJobs,
       })
       if (matched) {
-        followup = matched.followup
-        parentJob = matched.job || findJobByFollowup(followup, allJobs)
-        matchedSessionReason = matched.reason
+        if (matched.quarantinedJobId) {
+          followup = undefined
+          quarantinedRecapAnchor = `job:${matched.quarantinedJobId}`
+          parentJob = matched.job || null
+          matchedSessionReason = 'quarantined_clean_recap'
+        } else {
+          followup = matched.followup
+          parentJob = matched.job || findJobByFollowup(followup, allJobs)
+          matchedSessionReason = matched.reason
+        }
       }
     }
-    const parentRoleFollowups = parentJob?.result?.role_followups || null
+    const parentRoleFollowups = (!quarantinedRecapAnchor && parentJob?.result?.role_followups) || null
 
     // Preset resolution (when caller or panel selects a preset and explicit subagents[] aren't passed)
     const explicitSubagents = Array.isArray(rawArgs.subagents) && rawArgs.subagents.length > 0
@@ -334,6 +342,7 @@ class JobRunner extends EventEmitter {
       packingReport: packed.packingReport,
       files,
       followup,
+      quarantinedRecapAnchor,
       parentRoleFollowups,
       includeFullContent,
       structuredReplies,
@@ -432,7 +441,9 @@ class JobRunner extends EventEmitter {
         const orchestrated = await executeLocalOrchestration({
           bridgeClient: this.bridgeClient,
           orchestrationMode: norm.strategy === 'pipeline' ? 'pipeline' : 'parallel',
-          overallPrompt: norm.prompt,
+          overallPrompt: norm.quarantinedRecapAnchor
+            ? `${buildLocalHistoryRecap(norm.quarantinedRecapAnchor, Object.values(this.jobStore.jobs || {}))}${norm.prompt}`.slice(0, 32000)
+            : norm.prompt,
           subagents: norm.subagents,
           files: norm.files,
           editableSlotNames: norm.editableSlotNames,
@@ -445,6 +456,7 @@ class JobRunner extends EventEmitter {
           signal: controller.signal,
           jobTimeoutMs: norm.settings.job_timeout_ms,
           idleTimeoutMs: norm.settings.idle_timeout_ms,
+          antiDowngradeRetry: Boolean(norm.settings.anti_downgrade_retry),
           runWithStreamSlot: (fn, sig) => this._runWithUpstreamSlot(fn, sig),
           getHistoryRecap: (fu, roleSlug) => buildLocalHistoryRecap(fu, Object.values(this.jobStore.jobs || {}), { roleSlug }),
           onFollowupRecovered: hadRecap => {
@@ -515,12 +527,18 @@ class JobRunner extends EventEmitter {
     }
 
     // Branch B: Standard single-session cloud delegation
+    const quarantinePrefix = norm.quarantinedRecapAnchor
+      ? buildLocalHistoryRecap(norm.quarantinedRecapAnchor, Object.values(this.jobStore.jobs || {}))
+      : ''
+    const baseBranchBPrompt = quarantinePrefix
+      ? `${quarantinePrefix}${norm.prompt}`.slice(0, 32000)
+      : norm.prompt
     const scopeNotice = norm.mode === 'workspace_write'
       ? buildWriteScopeNotice(norm.editableSlotNames, norm.readonlySlotNames)
       : ''
     const scopedPrompt = scopeNotice
-      ? `${norm.prompt}\n${scopeNotice}`.slice(0, 32000)
-      : norm.prompt
+      ? `${baseBranchBPrompt}\n${scopeNotice}`.slice(0, 32000)
+      : baseBranchBPrompt
     const bridgePrompt = decoratePromptForSubagentReplies(scopedPrompt, {
       enabled: norm.structuredReplies,
       count: norm.count,
@@ -610,15 +628,64 @@ class JobRunner extends EventEmitter {
         }
       }
 
+      let dg = detectModelDowngrade(norm.model, rawResult)
+      let modelDowngrade = null
+      if (dg.downgraded && norm.settings.anti_downgrade_retry) {
+        const firstDownModel = dg.toModel
+        const ts = new Date().toISOString()
+        const warnText = `检测到上游模型降级 (${norm.model} -> ${firstDownModel})，正在切断旧链开启干净会话重试…`
+        const curJob = this.jobStore.get(jobId)
+        if (curJob) {
+          curJob.progress = [...(curJob.progress || []), { ts, text: warnText }].slice(-30)
+          this.jobStore.scheduleSave()
+          this._emit('job_progress', { job_id: jobId, ts, text: warnText })
+        }
+        agentMap.clear()
+        const recap = bridgePayload.followup
+          ? buildLocalHistoryRecap(bridgePayload.followup, Object.values(this.jobStore.jobs || {}))
+          : ''
+        const cleanPrompt = recap ? `${recap}${bridgePayload.prompt}`.slice(0, 32000) : bridgePayload.prompt
+        const cleanPayload = { ...bridgePayload, prompt: cleanPrompt }
+        delete cleanPayload.followup
+        rawResult = await this._runWithUpstreamSlot(
+          () => this.bridgeClient.delegateStream(cleanPayload, streamOpts),
+          controller.signal,
+        )
+        dg = detectModelDowngrade(norm.model, rawResult)
+        if (!dg.downgraded) {
+          modelDowngrade = {
+            downgraded: false,
+            recovered: true,
+            retried: true,
+            requested_model: norm.model,
+            recovered_from: firstDownModel,
+          }
+        }
+      }
+
+      if (dg.downgraded) {
+        modelDowngrade = {
+          downgraded: true,
+          quarantined: true,
+          retried: Boolean(norm.settings.anti_downgrade_retry),
+          requested_model: norm.model,
+          to_model: dg.toModel,
+          effective_models: dg.effectiveModels,
+        }
+      }
+
       // Merge final upstream agents with our tracked timing metadata
       const finalAgents = Array.isArray(rawResult.agents) && rawResult.agents.length > 0
         ? rawResult.agents.map(a => {
             const tracked = agentMap.get(a.id) || {}
+            const agModel = a.model || tracked.model || rawResult.model || norm.model
             return {
               id: a.id || tracked.id || '',
               path: a.path || tracked.path || '',
               status: a.status || tracked.status || 'completed',
-              model: a.model || tracked.model || rawResult.model || norm.model,
+              model: agModel,
+              requested_model: norm.model,
+              downgraded: agModel.toLowerCase() !== norm.model.toLowerCase() && agModel.toLowerCase().includes('luna'),
               effort: a.effort || tracked.effort || norm.appliedEffort,
               startedAt: tracked.startedAt || null,
               completedAt: tracked.completedAt || new Date().toISOString(),
@@ -643,9 +710,11 @@ class JobRunner extends EventEmitter {
         changes: filteredChanges.kept,
         ignored_readonly_changes: filteredChanges.ignoredReadonly.length ? filteredChanges.ignoredReadonly : undefined,
         diffs,
-        followup: rawResult.followup || null,
+        // Quarantine poisoned threadId if upstream downgraded to 5.6-luna
+        followup: modelDowngrade?.quarantined ? null : (rawResult.followup || null),
+        model_downgrade: modelDowngrade,
         agents: finalAgents,
-        model: rawResult.model || norm.model,
+        model: modelDowngrade?.downgraded ? modelDowngrade.to_model : (rawResult.model || norm.model),
         requestedEffort: rawResult.requestedEffort || norm.appliedEffort,
       }
 
@@ -886,7 +955,9 @@ class JobRunner extends EventEmitter {
       last_event_seconds_ago: lastEventSecondsAgo,
       task: job.promptHead || '',
       prompt: job.prompt || job.promptHead || '',
-      model: job.args?.model || null,
+      model: resultOut?.model || job.args?.model || null,
+      requested_model: job.args?.model || null,
+      model_downgrade: resultOut?.model_downgrade || null,
       effort: job.args?.effort || null,
       requested_effort: job.args?.requestedEffort || job.args?.effort || null,
       effort_clamped: Boolean(job.args?.effortClamped),

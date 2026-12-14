@@ -91,6 +91,49 @@ function normalizeDefaultMode(val, fallback = 'workspace_write') {
   return fallback
 }
 
+function detectModelDowngrade(requestedModel, rawResult = {}) {
+  const req = String(requestedModel || '').trim()
+  if (!req) return { downgraded: false, isLuna: false, requestedModel: req, effectiveModels: [] }
+  const reqLower = req.toLowerCase()
+  const reqIsLuna = reqLower.includes('luna')
+
+  const seen = new Set()
+  if (typeof rawResult.model === 'string' && rawResult.model.trim()) {
+    seen.add(rawResult.model.trim())
+  }
+  if (Array.isArray(rawResult.agents)) {
+    for (const a of rawResult.agents) {
+      if (typeof a?.model === 'string' && a.model.trim()) {
+        seen.add(a.model.trim())
+      }
+    }
+  }
+
+  const mismatched = [...seen].filter(m => m.toLowerCase() !== reqLower)
+  if (mismatched.length === 0) {
+    return { downgraded: false, isLuna: false, requestedModel: req, effectiveModels: [...seen] }
+  }
+
+  const hasLuna = !reqIsLuna && mismatched.some(m => m.toLowerCase().includes('luna'))
+  // Treat any unrequested luna route or lower-family reroute (e.g. gpt-6.3 -> gpt-5.6) as downgrade
+  const reqMajor = Number((reqLower.match(/^gpt-(\d+(?:\.\d+)?)/) || [])[1] || 0)
+  const lowerMajor = mismatched.some(m => {
+    const effMajor = Number((m.toLowerCase().match(/^gpt-(\d+(?:\.\d+)?)/) || [])[1] || 0)
+    return reqMajor > 0 && effMajor > 0 && effMajor < reqMajor
+  })
+
+  if (!hasLuna && !lowerMajor) {
+    return { downgraded: false, isLuna: false, requestedModel: req, effectiveModels: [...seen] }
+  }
+
+  return {
+    downgraded: true,
+    isLuna: hasLuna,
+    requestedModel: req,
+    toModel: mismatched[0],
+    effectiveModels: mismatched,
+  }
+}
 function effectiveTimeoutsForEffort(effort, { jobTimeoutMs = 900000, idleTimeoutMs = 360000 } = {}) {
   let jobMs = Number(jobTimeoutMs) || 900000
   let idleMs = Number(idleTimeoutMs) || 360000
@@ -150,6 +193,7 @@ function loadConfig(overrides = {}) {
       default_strategy: VALID_STRATEGIES.includes(overrides.defaultStrategy || env.DOT_DEFAULT_STRATEGY) ? (overrides.defaultStrategy || env.DOT_DEFAULT_STRATEGY) : 'auto',
       default_preset: String(overrides.defaultPreset || env.DOT_DEFAULT_PRESET || 'auto').trim() || 'auto',
       synthesis_effort: normalizeEffort(overrides.synthesisEffort || env.DOT_SYNTHESIS_EFFORT, 'low'),
+      anti_downgrade_retry: overrides.antiDowngradeRetry ?? parseBoolOpt(env.DOT_ANTI_DOWNGRADE_RETRY, true),
     },
   }
   return config
@@ -171,6 +215,7 @@ module.exports = {
   expandHome,
   clampEffortToCap,
   effectiveTimeoutsForEffort,
+  detectModelDowngrade,
   loadConfig,
   atomicWriteJson,
 }

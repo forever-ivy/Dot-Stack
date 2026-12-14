@@ -113,7 +113,8 @@ function findMatchingConversation({ prompt, files = [], sourcePaths = [], worksp
     .filter(j => {
       if (!j || j.status !== 'done') return false
       const fu = j.result?.followup
-      if (!fu || !String(fu).startsWith('dot_')) return false
+      const quarantined = Boolean(j.result?.model_downgrade?.quarantined)
+      if ((!fu || !String(fu).startsWith('dot_')) && !quarantined) return false
       if (model && j.args?.model && j.args.model !== model) return false
       // Strict cross-project guard: two distinct workspace roots never share an implicit or named session
       if (normRoot && j.workspaceRoot && String(j.workspaceRoot).trim() !== normRoot) return false
@@ -124,12 +125,19 @@ function findMatchingConversation({ prompt, files = [], sourcePaths = [], worksp
 
   if (candidates.length === 0) return null
 
+  const toMatchResult = (j, reason) => ({
+    followup: j.result?.model_downgrade?.quarantined ? null : (j.result?.followup || null),
+    quarantinedJobId: j.result?.model_downgrade?.quarantined ? j.id : null,
+    job: j,
+    reason,
+  })
+
   // 1) Explicit session tag match
   if (session && typeof session === 'string' && session.trim()) {
     const target = session.trim().toLowerCase()
     const match = candidates.find(j => String(j.args?.session || '').trim().toLowerCase() === target)
     if (match) {
-      return { followup: match.result.followup, job: match, reason: `session:${session.trim()}` }
+      return toMatchResult(match, `session:${session.trim()}`)
     }
   }
 
@@ -156,7 +164,7 @@ function findMatchingConversation({ prompt, files = [], sourcePaths = [], worksp
       if ((sharedSpecific >= 1 && jaccard >= 0.35) || (sharedSpecific >= 2) || (shared >= 2 && jaccard >= 0.5)) {
         if (jaccard > bestScore) {
           bestScore = jaccard
-          best = { followup: j.result.followup, job: j, reason: `files(${shared}/${curFiles.size})` }
+          best = toMatchResult(j, `files(${shared}/${curFiles.size})`)
         }
       }
     }
@@ -173,7 +181,7 @@ function findMatchingConversation({ prompt, files = [], sourcePaths = [], worksp
       const sim = jaccardSimilarity(curTokens, tokenizeTopic(prevText))
       if (sim >= 0.12 && sim > bestSim) {
         bestSim = sim
-        best = { followup: j.result.followup, job: j, reason: `topic(${Math.round(sim * 100)}%)` }
+        best = toMatchResult(j, `topic(${Math.round(sim * 100)}%)`)
       }
     }
     if (best) return best
@@ -182,7 +190,7 @@ function findMatchingConversation({ prompt, files = [], sourcePaths = [], worksp
     const latest = candidates[0]
     const latestAge = now - (Date.parse(latest.finishedAt || latest.createdAt || '') || 0)
     if (latestAge <= 20 * 60 * 1000) {
-      return { followup: latest.result.followup, job: latest, reason: 'recent_continuation' }
+      return toMatchResult(latest, 'recent_continuation')
     }
   }
 
@@ -235,15 +243,16 @@ function advanceStaleFollowup(requestedFollowup, jobs = []) {
   }
 }
 
-function buildLocalHistoryRecap(followupId, jobs = [], { roleSlug = null } = {}) {
-  if (!followupId) return ''
-  // Collect up to 3 turns along the chain ending at followupId
+function buildLocalHistoryRecap(followupOrJobId, jobs = [], { roleSlug = null } = {}) {
+  if (!followupOrJobId) return ''
+  // Collect up to 3 turns along the chain ending at followupOrJobId (supports dot_<uuid> OR job:<id> for quarantined turns)
   const turns = []
-  let target = followupId
+  let target = followupOrJobId
   const seenJobs = new Set()
   for (let i = 0; i < 3 && target; i++) {
-    const job = findJobByFollowup(target, jobs) ||
-      jobs.find(j => j && j.status === 'done' && j.args?.followup === target)
+    const job = String(target).startsWith('job:')
+      ? jobs.find(j => j && j.status === 'done' && j.id === String(target).slice(4))
+      : (findJobByFollowup(target, jobs) || jobs.find(j => j && j.status === 'done' && j.args?.followup === target))
     if (!job || seenJobs.has(job.id)) break
     seenJobs.add(job.id)
 

@@ -446,3 +446,133 @@ test('Context Reuse: per-role native followup chains across multi-agent turns + 
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('Anti-Downgrade: recovers from tainted followup downgraded to gpt-5.6-luna, and quarantines persistent luna downgrades', async () => {
+  let mode = 'normal' // 'normal' | 'tainted_chain_only' | 'always_luna'
+  const seen = []
+
+  const mockBridge = http.createServer((req, res) => {
+    if (req.url === '/index.html') {
+      res.writeHead(200)
+      return res.end('<script>const UI_TOKEN = "88888888888888888888888888888888"</script>')
+    }
+    if (req.url === '/api/ui/delegate') {
+      let raw = ''
+      req.on('data', c => { raw += c })
+      req.on('end', () => {
+        const body = JSON.parse(raw)
+        seen.push({ prompt: body.prompt, followup: body.followup || null })
+
+        const shouldDowngrade =
+          mode === 'always_luna' ||
+          (mode === 'tainted_chain_only' && Boolean(body.followup))
+
+        const effModel = shouldDowngrade ? 'gpt-5.6-luna' : body.model
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
+        res.write(JSON.stringify({
+          type: 'result',
+          summary: `Executed on ${effModel} (#${seen.length})`,
+          changes: [],
+          followup: `dot_chain_${seen.length}`,
+          agents: [{ id: `ag_${seen.length}`, path: '/root/analyst', status: 'completed', model: effModel, effort: body.effort }],
+          model: effModel,
+          requestedEffort: body.effort,
+        }) + '\n')
+        res.end()
+      })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise(r => mockBridge.listen(0, '127.0.0.1', r))
+  const bridgePort = mockBridge.address().port
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dot-stack-luna-'))
+  const stack = createDotStack({
+    skipDotEnv: true,
+    mcpPort: 0,
+    uiEnabled: false,
+    bridgePort,
+    dataDir,
+  })
+  const { mcpPort } = await stack.start()
+
+  const callTool = async (name, args) => {
+    const r = await rawHttp({
+      port: mcpPort,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })
+    const parsed = JSON.parse(r.body)
+    return { isError: Boolean(parsed.result.isError), data: JSON.parse(parsed.result.content[0].text) }
+  }
+
+  try {
+    // Turn 1: Healthy turn establishes session 'luna-guard'
+    const s1 = await callTool('dot_delegate_async', {
+      prompt: '第一轮架构安全性分析',
+      session: 'luna-guard',
+      count: 1,
+    })
+    const d1 = await callTool('dot_job', { job_id: s1.data.job_id, wait_seconds: 5 })
+    assert.equal(d1.data.status, 'done')
+    assert.equal(d1.data.model, 'gpt-6.3-astra')
+    assert.ok(d1.data.followup)
+
+    // Turn 2: Old threadId is tainted and routes to gpt-5.6-luna -> auto-severs tainted chain, retries once clean, and recovers gpt-6.3-astra!
+    mode = 'tainted_chain_only'
+    seen.length = 0
+    const s2 = await callTool('dot_delegate_async', {
+      prompt: '第二轮继续深入',
+      session: 'luna-guard',
+      count: 1,
+    })
+    const d2 = await callTool('dot_job', { job_id: s2.data.job_id, wait_seconds: 5 })
+    assert.equal(d2.data.status, 'done')
+    assert.equal(seen.length, 2) // 1st with followup (got 5.6-luna) -> 2nd clean without followup (got 6.3-astra)
+    assert.ok(seen[0].followup)
+    assert.equal(seen[1].followup, null)
+    assert.match(seen[1].prompt, /\[Continued Context from Previous Dot Turn\]/)
+    assert.equal(d2.data.model, 'gpt-6.3-astra')
+    assert.equal(d2.data.model_downgrade.recovered, true)
+    assert.equal(d2.data.model_downgrade.recovered_from, 'gpt-5.6-luna')
+    assert.ok(d2.data.followup)
+
+    // Turn 3: Persistent IP/account downgrade ('always_luna') -> retries at most once, surfaces warning, and quarantines followup=null!
+    mode = 'always_luna'
+    seen.length = 0
+    const s3 = await callTool('dot_delegate_async', {
+      prompt: '第三轮触发全局节点风控',
+      session: 'luna-guard',
+      count: 1,
+    })
+    const d3 = await callTool('dot_job', { job_id: s3.data.job_id, wait_seconds: 5 })
+    assert.equal(d3.data.status, 'done')
+    assert.equal(seen.length, 2) // Strictly capped at 1 retry!
+    assert.equal(d3.data.model, 'gpt-5.6-luna')
+    assert.equal(d3.data.model_downgrade.downgraded, true)
+    assert.equal(d3.data.model_downgrade.quarantined, true)
+    assert.equal(d3.data.followup, null) // Poisoned threadId severed!
+
+    // Turn 4: IP recovers ('normal') -> next turn in 'luna-guard' starts on a clean thread with local recap instead of poisoned threadId!
+    mode = 'normal'
+    seen.length = 0
+    const s4 = await callTool('dot_delegate_async', {
+      prompt: '第四轮换节点后继续',
+      session: 'luna-guard',
+      count: 1,
+    })
+    const d4 = await callTool('dot_job', { job_id: s4.data.job_id, wait_seconds: 5 })
+    assert.equal(d4.data.status, 'done')
+    assert.equal(d4.data.matched_session_reason, 'quarantined_clean_recap')
+    assert.equal(seen[0].followup, null)
+    assert.match(seen[0].prompt, /\[Continued Context from Previous Dot Turn\]/)
+    assert.equal(d4.data.model, 'gpt-6.3-astra')
+    assert.ok(d4.data.followup)
+  } finally {
+    await stack.stop()
+    await new Promise(r => mockBridge.close(r))
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})

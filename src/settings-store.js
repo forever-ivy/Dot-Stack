@@ -121,6 +121,12 @@ class SettingsStore {
       }
       next.synthesis_effort = patch.synthesis_effort
     }
+    if (patch.anti_downgrade_retry !== undefined) {
+      if (typeof patch.anti_downgrade_retry !== 'boolean') {
+        throw new Error('anti_downgrade_retry must be a boolean')
+      }
+      next.anti_downgrade_retry = patch.anti_downgrade_retry
+    }
     return next
   }
 

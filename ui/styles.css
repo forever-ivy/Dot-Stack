@@ -609,6 +609,29 @@ html, body {
   word-break: break-word;
 }
 
+.warn-callout {
+  padding: 12px 15px;
+  border-radius: 10px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface-low);
+  color: var(--on-surface);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.downgrade-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: var(--error-container);
+  color: var(--on-error-container);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 500;
+}
+
 /* ==================== Elevated Sub-Agent Cards (Stitch Exact) ==================== */
 .agents-stack {
   display: flex;

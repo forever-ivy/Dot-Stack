@@ -1,6 +1,6 @@
 'use strict'
 
-const { VALID_EFFORTS, VALID_MODES, clampEffortToCap, effectiveTimeoutsForEffort } = require('./config')
+const { VALID_EFFORTS, VALID_MODES, clampEffortToCap, effectiveTimeoutsForEffort, detectModelDowngrade } = require('./config')
 const { buildDiffsForChanges } = require('./diff')
 
 const VALID_STRATEGIES = ['auto', 'cloud', 'parallel', 'pipeline']
@@ -145,6 +145,7 @@ async function runSingleSubagent({
   signal,
   jobTimeoutMs,
   idleTimeoutMs,
+  antiDowngradeRetry = true,
   runWithStreamSlot,
   getHistoryRecap,
   onFollowupRecovered,
@@ -222,12 +223,44 @@ async function runSingleSubagent({
     }
   }
 
+  let dg = detectModelDowngrade(spec.model, raw)
+  let recoveredFromModel = null
+  let didDowngradeRetry = false
+  if (dg.downgraded && antiDowngradeRetry) {
+    didDowngradeRetry = true
+    const firstDownModel = dg.toModel
+    onProgress?.(`[${spec.role}] 检测到上游降级 (${spec.model} -> ${firstDownModel})，正在切断旧链开启干净会话重试…`)
+    const recap = (payload.followup && getHistoryRecap) ? (getHistoryRecap(payload.followup, spec.slug) || '') : ''
+    const cleanPrompt = recap ? `${recap}${payload.prompt}`.slice(0, 32000) : payload.prompt
+    const cleanPayload = { ...payload, prompt: cleanPrompt }
+    delete cleanPayload.followup
+    raw = await invoke(() => bridgeClient.delegateStream(cleanPayload, {
+      signal,
+      jobTimeoutMs: effTimeouts.jobTimeoutMs,
+      idleTimeoutMs: effTimeouts.idleTimeoutMs,
+      onEvent: ev => {
+        if (ev.type === 'progress' && ev.text) {
+          onProgress?.(`[${spec.role}] ${ev.text}`)
+        }
+      },
+    }))
+    dg = detectModelDowngrade(spec.model, raw)
+    if (!dg.downgraded) {
+      recoveredFromModel = firstDownModel
+      onProgress?.(`[${spec.role}] 新会话已恢复至 ${raw.model || spec.model}`)
+    }
+  }
+
+  const effectiveAgentModel = dg.downgraded ? dg.toModel : (raw.model || spec.model)
   const completedAt = new Date().toISOString()
   const durationMs = Math.max(0, Date.parse(completedAt) - Date.parse(startedAt))
   const doneAgent = {
     ...baseAgent,
     status: 'completed',
-    model: raw.model || spec.model,
+    model: effectiveAgentModel,
+    requested_model: spec.model,
+    downgraded: dg.downgraded,
+    recovered_from: recoveredFromModel,
     completedAt,
     duration_ms: durationMs,
   }
@@ -241,12 +274,34 @@ async function runSingleSubagent({
       agent_id: id,
       path: spec.path,
       status: 'completed',
-      model: doneAgent.model,
+      model: effectiveAgentModel,
+      requested_model: spec.model,
+      downgraded: dg.downgraded,
+      recovered_from: recoveredFromModel,
       effort: spec.effort,
       duration_ms: durationMs,
     },
     changes: Array.isArray(raw.changes) ? raw.changes : [],
-    followup: raw.followup || null,
+    // Quarantine tainted threadId whenever model was downgraded so next turn never inherits 5.6-luna lock
+    followup: dg.downgraded ? null : (raw.followup || null),
+    downgrade: dg.downgraded
+      ? {
+          downgraded: true,
+          quarantined: true,
+          retried: didDowngradeRetry,
+          requested_model: spec.model,
+          to_model: dg.toModel,
+          effective_models: dg.effectiveModels,
+        }
+      : (recoveredFromModel
+          ? {
+              downgraded: false,
+              recovered: true,
+              retried: true,
+              requested_model: spec.model,
+              recovered_from: recoveredFromModel,
+            }
+          : null),
   }
 }
 
@@ -299,6 +354,7 @@ async function executeLocalOrchestration({
   signal,
   jobTimeoutMs,
   idleTimeoutMs,
+  antiDowngradeRetry = true,
   runWithStreamSlot,
   getHistoryRecap,
   onFollowupRecovered,
@@ -354,6 +410,7 @@ async function executeLocalOrchestration({
         signal,
         jobTimeoutMs,
         idleTimeoutMs,
+        antiDowngradeRetry,
         runWithStreamSlot,
         getHistoryRecap,
         onFollowupRecovered,
@@ -404,6 +461,7 @@ async function executeLocalOrchestration({
         signal,
         jobTimeoutMs,
         idleTimeoutMs,
+        antiDowngradeRetry,
         runWithStreamSlot,
         getHistoryRecap,
         onFollowupRecovered,
@@ -532,7 +590,8 @@ async function executeLocalOrchestration({
         }
       }
       consolidatedSummary = synthRaw.summary || ''
-      if (synthRaw.followup) {
+      const synthDg = detectModelDowngrade(model, synthRaw)
+      if (synthRaw.followup && !synthDg.downgraded) {
         latestFollowup = synthRaw.followup
         roleFollowups.__synthesis__ = synthRaw.followup
       }
@@ -550,6 +609,30 @@ async function executeLocalOrchestration({
     .map(r => `### [Subagent: ${r.role}]\n${r.content}`)
     .join('\n\n') + `\n\n### [Summary]\n${consolidatedSummary}`
 
+  const downgradedEntries = results.map(r => r.downgrade).filter(d => d?.downgraded)
+  const recoveredEntries = results.map(r => r.downgrade).filter(d => d?.recovered)
+  let modelDowngrade = null
+  if (downgradedEntries.length > 0) {
+    const effSet = [...new Set(downgradedEntries.flatMap(d => d.effective_models || [d.to_model]).filter(Boolean))]
+    modelDowngrade = {
+      downgraded: true,
+      quarantined: true,
+      retried: downgradedEntries.some(d => d.retried),
+      requested_model: model,
+      to_model: effSet[0] || downgradedEntries[0].to_model,
+      effective_models: effSet,
+    }
+    latestFollowup = null
+  } else if (recoveredEntries.length > 0) {
+    modelDowngrade = {
+      downgraded: false,
+      recovered: true,
+      retried: true,
+      requested_model: model,
+      recovered_from: recoveredEntries[0].recovered_from,
+    }
+  }
+
   return {
     summary: rawCombinedSummary,
     consolidated_summary: consolidatedSummary,
@@ -558,12 +641,13 @@ async function executeLocalOrchestration({
     ignored_readonly_changes: ignoredReadonlySet.size ? [...ignoredReadonlySet] : undefined,
     diffs,
     followup: latestFollowup,
-    role_followups: Object.keys(roleFollowups).length ? roleFollowups : undefined,
+    role_followups: (!modelDowngrade?.quarantined && Object.keys(roleFollowups).length) ? roleFollowups : undefined,
     role_followups_used: Object.keys(roleFollowupsUsed).length ? roleFollowupsUsed : undefined,
     reused_role_chains: reusedNativeCount,
     recap_injected_branches: recapCount,
+    model_downgrade: modelDowngrade,
     agents,
-    model,
+    model: modelDowngrade?.downgraded ? modelDowngrade.to_model : model,
     requestedEffort: subagents.map(s => s.effort).join('/'),
     strategy: orchestrationMode,
   }
