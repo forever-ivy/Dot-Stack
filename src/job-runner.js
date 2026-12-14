@@ -1,5 +1,7 @@
 'use strict'
 
+const fs = require('node:fs')
+const path = require('node:path')
 const { EventEmitter } = require('node:events')
 const { randomUUID } = require('node:crypto')
 const { VALID_EFFORTS, VALID_MODES, VALID_STRATEGIES, clampEffortToCap } = require('./config')
@@ -18,17 +20,25 @@ const {
   shouldUseLocalOrchestrator,
   executeLocalOrchestration,
 } = require('./orchestrator')
+const {
+  packWorkspaceContext,
+  resolveWorkspaceRoot,
+  resolveInsideWorkspace,
+  sha256,
+} = require('./context-packer')
+const { resolvePreset } = require('./presets')
 
 class JobRunner extends EventEmitter {
-  constructor({ bridgeClient, jobStore, settingsStore }) {
+  constructor({ bridgeClient, jobStore, settingsStore, presetsFile = null }) {
     super()
     this.bridgeClient = bridgeClient
     this.jobStore = jobStore
     this.settingsStore = settingsStore
+    this.presetsFile = presetsFile
     this.activeControllers = new Map()
   }
 
-  _validateAndNormalizeInput(rawArgs = {}, { source = 'mcp' } = {}) {
+  async _validateAndNormalizeInput(rawArgs = {}, { source = 'mcp' } = {}) {
     const settings = this.settingsStore.get()
     const usePanelOverride = source === 'mcp' && Boolean(settings.panel_override)
 
@@ -37,17 +47,34 @@ class JobRunner extends EventEmitter {
       throw new Error('prompt must be a non-empty string of 1–32000 characters')
     }
 
-    const files = Array.isArray(rawArgs.files) ? rawArgs.files : []
-    if (files.length > 20) {
-      throw new Error('files cannot exceed 20 items')
-    }
-    let totalBytes = 0
-    for (const f of files) {
+    const inlineFiles = Array.isArray(rawArgs.files) ? rawArgs.files : []
+    for (const f of inlineFiles) {
       if (!f || typeof f.name !== 'string' || !f.name.trim() || typeof f.content !== 'string') {
         throw new Error('each file must have non-empty string name and string content')
       }
-      totalBytes += Buffer.byteLength(f.content)
     }
+
+    const editablePaths = Array.isArray(rawArgs.editable_paths) ? rawArgs.editable_paths : []
+    const readonlyPaths = Array.isArray(rawArgs.readonly_paths) ? rawArgs.readonly_paths : []
+    const mediaPaths = Array.isArray(rawArgs.media_paths) ? rawArgs.media_paths : []
+    const commandOutputs = Array.isArray(rawArgs.command_outputs) ? rawArgs.command_outputs : []
+
+    const packed = await packWorkspaceContext({
+      workspaceRoot: rawArgs.workspace_root,
+      editablePaths,
+      readonlyPaths,
+      inlineFiles,
+      includeGitDiff: Boolean(rawArgs.include_git_diff),
+      includeRepoMap: Boolean(rawArgs.include_repo_map),
+      mediaPaths,
+      commandOutputs,
+    })
+
+    const files = packed.files
+    if (files.length > 20) {
+      throw new Error('files cannot exceed 20 items')
+    }
+    const totalBytes = files.reduce((acc, f) => acc + Buffer.byteLength(f.content), 0)
     if (totalBytes > 512 * 1024) {
       throw new Error('files total size cannot exceed 512 KB')
     }
@@ -127,15 +154,38 @@ class JobRunner extends EventEmitter {
       }
     }
 
-    const strategy = rawArgs.strategy !== undefined ? String(rawArgs.strategy).trim() : 'auto'
-    if (!VALID_STRATEGIES.includes(strategy)) {
-      throw new Error(`strategy must be one of: ${VALID_STRATEGIES.join(', ')}`)
-    }
-
-    const rawSubagents = Array.isArray(rawArgs.subagents) && rawArgs.subagents.length > 0
+    // Preset resolution (when caller or panel selects a preset and explicit subagents[] aren't passed)
+    const explicitSubagents = Array.isArray(rawArgs.subagents) && rawArgs.subagents.length > 0
       ? rawArgs.subagents
       : parseInlineSubagents(prompt)
 
+    const requestedPreset = rawArgs.preset !== undefined && rawArgs.preset !== ''
+      ? String(rawArgs.preset).trim()
+      : (settings.default_preset || 'auto')
+
+    const resolvedPreset = !explicitSubagents
+      ? resolvePreset(requestedPreset, {
+          prompt,
+          mainEffort: appliedEffort,
+          maxEffort: settings.max_effort,
+          model,
+          defaultMode: mode,
+          hasFiles: files.length > 0,
+          hasEditableFiles: editablePaths.length > 0,
+          hasMedia: mediaPaths.length > 0,
+          presetsFile: this.presetsFile,
+        })
+      : null
+
+    let strategy = rawArgs.strategy !== undefined ? String(rawArgs.strategy).trim() : 'auto'
+    if (!VALID_STRATEGIES.includes(strategy)) {
+      throw new Error(`strategy must be one of: ${VALID_STRATEGIES.join(', ')}`)
+    }
+    if (resolvedPreset && strategy === 'auto') {
+      strategy = resolvedPreset.strategy
+    }
+
+    const rawSubagents = explicitSubagents || resolvedPreset?.subagents || null
     const subagents = normalizeSubagents(rawSubagents, {
       defaultEffort: appliedEffort,
       maxEffort: settings.max_effort,
@@ -150,7 +200,6 @@ class JobRunner extends EventEmitter {
       defaultStrategy: settings.default_strategy,
     })
 
-    // If user explicitly chose parallel/pipeline without subagents array, auto-split count into N equal roles
     let finalSubagents = subagents
     if (orchDecision.useLocal && (!finalSubagents || finalSubagents.length === 0)) {
       finalSubagents = Array.from({ length: count }, (_, i) => ({
@@ -161,7 +210,7 @@ class JobRunner extends EventEmitter {
         prompt: `Handle perspective #${i + 1} of ${count} for the overall task.`,
         requestedEffort: appliedEffort,
         effort: appliedEffort,
-        effortClamped: effortClamped,
+        effortClamped,
         model,
         mode,
       }))
@@ -170,14 +219,17 @@ class JobRunner extends EventEmitter {
     const effectiveCount = finalSubagents ? finalSubagents.length : count
     const synthesize = rawArgs.synthesize !== undefined
       ? Boolean(rawArgs.synthesize)
-      : (orchDecision.mode === 'parallel')
+      : (resolvedPreset ? resolvedPreset.synthesize : orchDecision.mode === 'parallel')
     const synthReq = rawArgs.synthesis_effort || settings.synthesis_effort || 'low'
     const synthesisEffort = clampEffortToCap(
       VALID_EFFORTS.includes(synthReq) ? synthReq : 'low',
       settings.max_effort,
     ).applied
 
-    const includeFullContent = rawArgs.include_full_content !== undefined ? Boolean(rawArgs.include_full_content) : true
+    // Default include_full_content to false when localFileMap exists so host saves context tokens (uses dot_apply instead)
+    const includeFullContent = rawArgs.include_full_content !== undefined
+      ? Boolean(rawArgs.include_full_content)
+      : !packed.localFileMap
     const structuredReplies = usePanelOverride
       ? Boolean(settings.structured_subagent_replies)
       : (rawArgs.structured_subagent_replies !== undefined
@@ -193,6 +245,7 @@ class JobRunner extends EventEmitter {
       appliedEffort,
       effortClamped,
       panelOverridden: usePanelOverride,
+      presetApplied: resolvedPreset ? resolvedPreset.name : null,
       strategy: orchDecision.mode,
       useLocalOrchestrator: orchDecision.useLocal,
       subagents: finalSubagents,
@@ -200,6 +253,9 @@ class JobRunner extends EventEmitter {
       synthesisEffort,
       session,
       matchedSessionReason,
+      workspaceRoot: packed.workspaceRoot,
+      localFileMap: packed.localFileMap,
+      packingReport: packed.packingReport,
       files,
       followup,
       includeFullContent,
@@ -208,8 +264,8 @@ class JobRunner extends EventEmitter {
     }
   }
 
-  submit(rawArgs, { source = 'mcp' } = {}) {
-    const norm = this._validateAndNormalizeInput(rawArgs, { source })
+  async submit(rawArgs, { source = 'mcp' } = {}) {
+    const norm = await this._validateAndNormalizeInput(rawArgs, { source })
     const runningCount = this.jobStore.countRunning()
     if (runningCount >= norm.settings.max_concurrency) {
       const ids = this.jobStore.getRunningIds()
@@ -241,6 +297,7 @@ class JobRunner extends EventEmitter {
         requestedEffort: norm.requestedEffort,
         effortClamped: norm.effortClamped,
         panelOverridden: norm.panelOverridden,
+        presetApplied: norm.presetApplied,
         strategy: norm.strategy,
         subagentsMeta: norm.subagents ? norm.subagents.map(s => ({ role: s.role, effort: s.effort, mode: s.mode })) : null,
         mode: norm.mode,
@@ -250,6 +307,10 @@ class JobRunner extends EventEmitter {
         include_full_content: norm.includeFullContent,
         files: norm.files,
       },
+      workspaceRoot: norm.workspaceRoot,
+      localFileMap: norm.localFileMap,
+      packingReport: norm.packingReport,
+      applied: null,
       progress: [],
       agents: [],
       result: null,
@@ -509,6 +570,93 @@ class JobRunner extends EventEmitter {
     })
   }
 
+  applyJob(jobId, { files: filterNames = null, dryRun = false, force = false } = {}) {
+    const job = this.jobStore.get(jobId)
+    if (!job) throw new Error(`Unknown job_id: ${jobId}`)
+    if (job.status !== 'done') throw new Error(`Job ${jobId} is not done (status=${job.status})`)
+    const allChanges = Array.isArray(job.result?.changes) ? job.result.changes : []
+    if (allChanges.length === 0) {
+      return { ok: true, dry_run: dryRun, applied: [], message: 'Job has no file changes to apply.' }
+    }
+    if (!job.workspaceRoot || !job.localFileMap) {
+      throw new Error(`Job ${jobId} has no local workspace_root / editable_paths mapping. Submit with workspace_root + editable_paths to use dot_apply.`)
+    }
+
+    const realRoot = resolveWorkspaceRoot(job.workspaceRoot)
+    const wantedSet = Array.isArray(filterNames) && filterNames.length > 0 ? new Set(filterNames) : null
+    const selectedChanges = wantedSet
+      ? allChanges.filter(ch => wantedSet.has(ch.name) || wantedSet.has(job.localFileMap[ch.name]?.relPath))
+      : allChanges
+
+    if (selectedChanges.length === 0) {
+      throw new Error('None of the requested files matched the job changes')
+    }
+
+    const plan = []
+    const conflicts = []
+
+    for (const ch of selectedChanges) {
+      const entry = job.localFileMap[ch.name]
+      if (!entry || !entry.absPath) {
+        throw new Error(`File "${ch.name}" is not in this job's local file map`)
+      }
+      if (!entry.editable) {
+        throw new Error(`Refusing to modify read-only file: ${entry.relPath || ch.name}`)
+      }
+      // Re-validate containment against symlink swaps or traversal
+      const checked = resolveInsideWorkspace(realRoot, entry.absPath, { allowMissing: true })
+      if (!force && fs.existsSync(checked.absPath)) {
+        const currentDisk = fs.readFileSync(checked.absPath, 'utf8')
+        if (sha256(currentDisk) !== entry.sha256) {
+          conflicts.push(checked.relPath)
+        }
+      }
+      plan.push({
+        name: ch.name,
+        absPath: checked.absPath,
+        relPath: checked.relPath,
+        content: ch.content,
+        bytes: Buffer.byteLength(ch.content, 'utf8'),
+      })
+    }
+
+    if (conflicts.length > 0) {
+      const err = new Error(`Local files changed since job submission (pass force=true to overwrite): ${conflicts.join(', ')}`)
+      err.code = 'CONFLICT'
+      err.conflicts = conflicts
+      throw err
+    }
+
+    const appliedList = []
+    for (const item of plan) {
+      if (!dryRun) {
+        fs.mkdirSync(path.dirname(item.absPath), { recursive: true })
+        const tmp = `${item.absPath}.dot.tmp.${process.pid}.${Date.now()}`
+        fs.writeFileSync(tmp, item.content, 'utf8')
+        fs.renameSync(tmp, item.absPath)
+        job.localFileMap[item.name].sha256 = sha256(item.content)
+      }
+      appliedList.push({ name: item.name, path: item.relPath, bytes: item.bytes })
+    }
+
+    if (!dryRun) {
+      const appliedMeta = {
+        at: new Date().toISOString(),
+        files: appliedList.map(a => a.path),
+      }
+      this.jobStore.update(jobId, { applied: appliedMeta, localFileMap: job.localFileMap })
+      this._emit('job_applied', { job_id: jobId, applied: appliedMeta })
+    }
+
+    return {
+      ok: true,
+      job_id: jobId,
+      dry_run: dryRun,
+      workspace_root: realRoot,
+      applied: appliedList,
+    }
+  }
+
   cancel(jobId, reason = 'cancelled by user') {
     const job = this.jobStore.get(jobId)
     if (!job) return { ok: false, status: 'unknown', job_id: jobId }
@@ -562,7 +710,11 @@ class JobRunner extends EventEmitter {
     if (resultOut && !showFull && Array.isArray(resultOut.changes) && resultOut.changes.length > 0) {
       resultOut = {
         ...resultOut,
-        changes: resultOut.changes.map(c => ({ name: c.name, bytes: Buffer.byteLength(c.content || '') })),
+        changes: resultOut.changes.map(c => ({
+          name: c.name,
+          rel_path: job.localFileMap?.[c.name]?.relPath || c.name,
+          bytes: Buffer.byteLength(c.content || ''),
+        })),
       }
     }
 
@@ -581,6 +733,7 @@ class JobRunner extends EventEmitter {
       requested_effort: job.args?.requestedEffort || job.args?.effort || null,
       effort_clamped: Boolean(job.args?.effortClamped),
       panel_overridden: Boolean(job.args?.panelOverridden),
+      preset: job.args?.presetApplied || null,
       strategy: job.args?.strategy || 'cloud',
       subagents_meta: job.args?.subagentsMeta || null,
       count: job.args?.count || null,
@@ -588,6 +741,10 @@ class JobRunner extends EventEmitter {
       session: job.args?.session || null,
       matched_session_reason: job.args?.matchedSessionReason || null,
       parent_followup: job.args?.followup || null,
+      workspace_root: job.workspaceRoot || null,
+      packing_report: job.packingReport || null,
+      applied: job.applied || null,
+      can_apply: Boolean(job.status === 'done' && job.workspaceRoot && job.localFileMap && (job.result?.changes || []).length > 0),
       files: job.args?.filesMeta || [],
       progress: job.progress || [],
       agents,

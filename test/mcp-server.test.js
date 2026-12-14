@@ -182,10 +182,10 @@ test('End-to-end MCP streaming, 403 uiToken refresh, followup, diffs, config cla
     const rootRes = await postJson(mcpPort, '/', {})
     assert.equal(rootRes.status, 404)
 
-    // 2) tools/list exposes all 5 tools
+    // 2) tools/list exposes all 6 tools
     const listRes = await postJson(mcpPort, '/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' })
     const toolNames = listRes.json.result.tools.map(t => t.name)
-    assert.deepEqual(toolNames, ['dot_delegate_async', 'dot_job', 'dot_jobs', 'dot_cancel', 'dot_config'])
+    assert.deepEqual(toolNames, ['dot_delegate_async', 'dot_job', 'dot_apply', 'dot_jobs', 'dot_cancel', 'dot_config'])
 
     // 3) Panel override (default true): caller's effort/count are overridden by panel settings!
     await mcpToolCall(mcpPort, 'dot_config', { default_effort: 'low', default_count: 3, panel_override: true })

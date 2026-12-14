@@ -1,10 +1,10 @@
 # Dot-Stack
 
-把 `chatgpt-dot-bridge`（ChatGPT Dot / `codex-aeon`）的**云端多子代理委派能力**封装成开箱即用的独立工程：
+专为本机 **Codex / Antigravity** 打造的零依赖 **ChatGPT Dot 纯 `delegate` 多子代理协作引擎**（宿主出手眼与测试验证，Dot 出多脑）：
 
-- **异步 MCP 服务（`:14327/mcp`）**：对接 ChatGPT 官方 App（自定义连接器）或任意 MCP 客户端，告别同步阻塞超时；
-- **本地可视化控制面板（`:14328`）**：纯本机端口（不进公网 Funnel），专注「**一键控参（支持 `面板控参` 强制接管宿主参数）+ 自动跟随实时查看每个子代理的独立回复**」，内置 Antigravity / ChatGPT 接入配置与「只传话」提示词一键复制；
-- **本机编码辅助 CLI（`bin/dot-cli.js`）**：一键打包本机文件或 `git diff` 提交、终端追踪进度、哈希防冲突安全 `apply` 写回工作区；
+- **纯本机 MCP 服务（`127.0.0.1:14327/mcp`，6 件套工具）**：支持传入 `workspace_root` + `editable_paths` / `readonly_paths` / `include_git_diff` / `include_repo_map` / `media_paths`（本机 `ffmpeg` 音画探针），自动分层打包突破 20 文件限制，返回精简 Unified Diff 并支持 **`dot_apply` 原子落盘**（带 workspace 边界校验与 `sha256` 防冲突锁）；
+- **本地编排调度与 4 套内置预设**：支持 `code_review` / `bug_hunt` / `implement`（流水线）/ `media_qc` 及 `~/.dot-stack/presets.json` 自定义，辅助子代理自动相对面板主 `Effort` 降 1 档省 5h 订阅额度；
+- **Stitch 黑白极简控制面板（`http://127.0.0.1:14328/`）**：自动跟随系统深/浅色、原生适配右边栏、支持 GFM Markdown 表格渲染、打包摘要与一键落盘；
 - **零外部依赖**：基于 Node.js >= 20 原生模块，无需 `npm install` 即可直接运行与测试。
 
 ---
@@ -62,15 +62,16 @@ bash scripts/start-funnel.sh
 
 ---
 
-## 3. MCP 工具 5 件套
+## 3. MCP 工具 6 件套
 
 | 工具 | 作用 |
 |---|---|
-| `dot_delegate_async` | 异步派发 1–4 个云端子代理，立即返回 `job_id`；支持 `followup` 多轮续接、单次 `effort` 覆盖与 `workspace_write` |
-| `dot_job` | 查询任务详情：运行中实时返回主线程 `progress`、各子代理状态与 `last_event_seconds_ago`；完成后返回 `subagent_replies`、`consolidated_summary`、`followup` 及 `diffs[]`（Unified Diff） |
+| `dot_delegate_async` | 异步派发 1–4 个子代理；支持本机 `workspace_root` 直读打包、`media_paths` 音画探针、`preset` 角色预设、`subagents[]` 独立分档与自动原对话续接 |
+| `dot_job` | 长轮询（`wait_seconds=20`）查询进度与结果：返回各子代理独立回复、汇总、Unified Diff、打包报告与 `followup` ID（带本地映射时默认省略大文件全文以省宿主上下文） |
+| `dot_apply` | 带 `workspace_root` 沙箱边界校验与 `sha256` 冲突保护，将已完成任务的代码改动原子写回本机 `editable_paths`（支持 `dry_run` 预览） |
 | `dot_jobs` | 列出最近任务、当前并发占用与状态摘要 |
 | `dot_cancel` | 立即取消运行中的任务并中断上游云端流 |
-| `dot_config` | 运行时查看或修改全局参数（`default_effort`、`max_effort` 上限锁、`default_count`、`max_concurrency`、超时等），立即持久化生效无需重启 |
+| `dot_config` | 运行时查看/修改全局参数（含 `default_effort`、`default_preset`、`default_strategy` 等）并列出可用预设 |
 
 ---
 

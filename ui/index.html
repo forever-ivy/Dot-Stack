@@ -80,6 +80,10 @@
         <div class="settings-inner">
           <div class="settings-grid">
             <label class="field">
+              <span>默认预设</span>
+              <select id="defaultPresetSelect" class="field-input"></select>
+            </label>
+            <label class="field">
               <span>调度方式</span>
               <select id="defaultStrategySelect" class="field-input">
                 <option value="auto">自动</option>
@@ -137,9 +141,9 @@
         <!-- Empty State -->
         <section class="empty-canvas" id="waitingView">
           <h2 class="headline-md">等待任务</h2>
-          <p class="body-md muted">在 ChatGPT 或 Antigravity 中提问，此处自动实时展示各子代理独立回复。</p>
+          <p class="body-md muted">在 Codex 或 Antigravity 中提问，此处自动实时展示各子代理独立回复。</p>
           <div class="empty-actions">
-            <button class="elevated-btn" id="waitingGuideBtn" type="button">接入与提示词</button>
+            <button class="elevated-btn" id="waitingGuideBtn" type="button">接入与协作指令</button>
             <button class="tertiary-btn" id="waitingDebugBtn" type="button">手动调试</button>
           </div>
         </section>
@@ -190,7 +194,10 @@
           <section class="diffs-section" id="diffsCard" hidden>
             <div class="section-bar">
               <span class="label-lg muted">代码改动</span>
-              <button class="tertiary-btn sm" id="copyApplyCmdBtn" type="button">复制 apply</button>
+              <div class="section-actions">
+                <button class="elevated-btn" id="applyJobBtn" type="button" hidden>落盘应用</button>
+                <button class="tertiary-btn sm" id="copyApplyCmdBtn" type="button">复制 CLI 命令</button>
+              </div>
             </div>
             <div id="diffsContainer"></div>
           </section>
@@ -199,22 +206,22 @@
     </div>
   </div>
 
-  <!-- Modal: Integration & Relay Prompt -->
+  <!-- Modal: Integration & Host Collaboration Instructions -->
   <div class="modal-backdrop" id="guideModal" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="guideModalTitle">
       <div class="modal-head">
-        <h3 class="title-md" id="guideModalTitle">接入与传话提示词</h3>
+        <h3 class="title-md" id="guideModalTitle">本机接入与协作指令</h3>
         <button class="icon-btn" id="closeGuideBtn" type="button" aria-label="关闭">✕</button>
       </div>
       <div class="tabs" id="guideTabs">
-        <button class="tab active" data-tab="prompt" type="button">传话提示词</button>
+        <button class="tab active" data-tab="prompt" type="button">协作指令</button>
         <button class="tab" data-tab="antigravity" type="button">Antigravity</button>
-        <button class="tab" data-tab="chatgpt" type="button">ChatGPT App</button>
+        <button class="tab" data-tab="codex" type="button">Codex</button>
       </div>
       <div class="modal-body">
         <div class="tab-panel" id="tab-prompt">
           <div class="copy-row">
-            <button class="elevated-btn" data-copy-target="relayPromptCode" type="button">复制提示词</button>
+            <button class="elevated-btn" data-copy-target="relayPromptCode" type="button">复制协作指令</button>
           </div>
           <pre class="code-block"><code id="relayPromptCode"></code></pre>
         </div>
@@ -224,11 +231,11 @@
           </div>
           <pre class="code-block"><code id="agMcpCode"></code></pre>
         </div>
-        <div class="tab-panel" id="tab-chatgpt" hidden>
+        <div class="tab-panel" id="tab-codex" hidden>
           <div class="copy-row">
-            <button class="elevated-btn" data-copy-target="chatgptSetupCode" type="button">复制步骤</button>
+            <button class="elevated-btn" data-copy-target="codexSetupCode" type="button">复制配置</button>
           </div>
-          <pre class="code-block"><code id="chatgptSetupCode"></code></pre>
+          <pre class="code-block"><code id="codexSetupCode"></code></pre>
         </div>
       </div>
     </div>

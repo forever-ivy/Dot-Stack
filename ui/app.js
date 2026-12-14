@@ -149,16 +149,21 @@ async function api(url, opts = {}) {
 function populateGuideSnippets() {
   const mcpPort = state.sys?.mcp_port || 14327
   $('relayPromptCode').textContent = [
-    '你是一个纯粹的「中转传话助手」，严禁自己直接回答用户的编码、架构、审查或分析问题。',
+    '你与 Dot-Stack（纯 delegate 多子代理大脑）按「你出手眼与验证，Dot 出多脑」协同工作：',
     '',
-    '收到用户的任何正式任务后，严格按以下流程执行：',
-    '1. 只调用 **1 次** `dot_delegate_async`（切勿对同一问题并发调用多次或复用同一个 `followup`）：',
-    '   - 常规多代理：将完整原始需求放入 `prompt`，按需求传 `count`（1–4）和稳定的 `session` 名称（如项目名），附带相关 `files`。',
-    '   - 需要不同子代理使用不同 `effort` 或分阶段流水线时：传入 `subagents: [{ role, prompt, effort }]` 与 `strategy: "parallel" | "pipeline"`，Dot-Stack 本地调度器会为每个子代理硬性执行各自指定的 effort。',
-    '2. 未指定分档时不要自行覆盖 `effort` 与 `model`（由用户的 Dot-Stack 本地控制面板接管）。',
-    '3. 拿到 `job_id` 后，调用 `dot_job(job_id, wait_seconds: 20)` 等待完成；若仍为 `running`，继续调用直到 `done` / `error` / `cancelled`。',
-    '4. 完成后忠实呈现 `result.subagent_replies`（各子代理独立回复）、`result.consolidated_summary`（汇总）与 `diffs`，并在末尾附上 `followup` ID。',
-    '5. 仅当用户明确说“取消任务”或“修改配置”时，才调用 `dot_cancel` 或 `dot_config`。',
+    '1. 派发前本地取证（≤ 10 秒）：',
+    '   - 切勿把大段文件内容塞进 MCP JSON！直接给 `dot_delegate_async` 传本机绝对路径 `workspace_root`，并按需填 `editable_paths`（允许修改的文件）、`readonly_paths`（参考代码/日志，超出 20 个自动合并）、`include_git_diff: true`、`include_repo_map: true`。',
+    '   - 若有报错或测试日志，直接放进 `command_outputs: [{ name, content }]`。',
+    '   - 若涉及视频/音频审查，传 `media_paths: ["相对路径.mp4"]`，Dot-Stack 会自动用本机 ffmpeg 抽客观音画指标 `media_metrics.txt`。',
+    '2. 单次调用编排：',
+    '   - 对同一问题只调用 **1 次** `dot_delegate_async`，传简短稳定的 `session` 名称以便自动识别并续接原对话。',
+    '   - 按任务场景选用预设 `preset`：`code_review` / `bug_hunt` / `implement`（流水线实现+复核）/ `media_qc`；或自定义 `subagents: [{ role, prompt, effort }]`。',
+    '   - 未显式要求时不要覆盖 `effort` 与 `model`（由本地面板主 Effort 统一控制，预设辅助子代理会自动降一档省额度）。',
+    '3. 等待结果：调用 `dot_job(job_id, wait_seconds: 20)` 长轮询直至 `done`。',
+    '4. 半自动落盘与验证闭环（硬上限最多自动回炉 2 轮）：',
+    '   - 审阅返回的 `diffs` 与 `subagent_replies`；若改动合理且无破坏风险，直接调用 `dot_apply(job_id)` 原子写回本机文件，然后立刻在本机跑测试/构建验证。',
+    '   - 若测试失败，将新报错放入 `command_outputs` 并带上本轮 `followup` 回炉 `dot_delegate_async` 修复；最多自动迭代 2 轮，仍未通过则停下来向用户汇报。',
+    '5. 最终忠实呈现各子代理核心结论、改动结果、验证输出与 `followup` ID。',
   ].join('\n')
 
   $('agMcpCode').textContent = JSON.stringify({
@@ -169,17 +174,12 @@ function populateGuideSnippets() {
     },
   }, null, 2)
 
-  $('chatgptSetupCode').textContent = [
-    '1. 启动公网 HTTPS 隧道（仅映射 MCP 端口 14327）：',
-    '   bash scripts/start-funnel.sh',
-    '   # 或使用 Cloudflare Tunnel：',
-    '   cloudflared tunnel --protocol http2 --url http://127.0.0.1:' + mcpPort,
+  $('codexSetupCode').textContent = [
+    '# 添加到 ~/.codex/config.toml（纯本机直连，无需任何公网隧道）',
+    '[mcp_servers.dot-stack]',
+    `url = "http://127.0.0.1:${mcpPort}/mcp"`,
     '',
-    '2. ChatGPT App → 设置 → 连接器 → 新增自定义连接器：',
-    '   URL：https://<你的公网域名>/mcp',
-    '   认证：No authentication',
-    '',
-    '3. 在项目指令中粘贴「传话提示词」即可。',
+    '# 然后把「协作指令」粘贴到项目的 AGENTS.md 或系统指令中即可。',
   ].join('\n')
 }
 
@@ -205,6 +205,12 @@ function renderControls() {
   $('defaultCountSelect').value = String(s.default_count)
   $('defaultModeSelect').value = s.default_mode
   $('defaultStrategySelect').value = s.default_strategy || 'auto'
+
+  const presets = state.sys.presets || []
+  const presetSel = $('defaultPresetSelect')
+  presetSel.innerHTML = '<option value="auto">自动</option>' +
+    presets.map(p => `<option value="${escapeHtml(p.name)}">${escapeHtml(p.label || p.name)}</option>`).join('')
+  presetSel.value = s.default_preset || 'auto'
 
   const synthSel = $('synthesisEffortSelect')
   synthSel.innerHTML = efforts.map(e => `<option value="${e}">${e}</option>`).join('')
@@ -361,6 +367,11 @@ function renderDiffs(job) {
   if (diffs.length === 0) { card.hidden = true; return }
   card.hidden = false
   card.dataset.applyCmd = `node bin/dot-cli.js apply ${job.job_id} --dry-run`
+  const applyBtn = $('applyJobBtn')
+  if (applyBtn) {
+    applyBtn.hidden = !job.can_apply
+    applyBtn.textContent = job.applied ? '已落盘' : '落盘应用'
+  }
 
   const container = $('diffsContainer')
   container.innerHTML = diffs.map((d, idx) => {
@@ -416,6 +427,17 @@ function renderInspector() {
     `<span id="detailElapsed">${job.elapsed_seconds}s</span>`,
   ]
   if (stratLabel) parts.push(`<span>${stratLabel}</span>`)
+  if (job.preset) parts.push(`<span>预设 ${escapeHtml(job.preset)}</span>`)
+  if (job.packing_report) {
+    const pr = job.packing_report
+    const totalFiles = (pr.editable_count || 0) + (pr.readonly_count || 0)
+    const packLabel = pr.bundled_readonly_count > 0
+      ? `${totalFiles} 文件(合并) · ${pr.total_kb} KB`
+      : `${pr.sent_slots} 文件 · ${pr.total_kb} KB`
+    parts.push(`<span>${escapeHtml(packLabel)}</span>`)
+    if (pr.media_probed && pr.media_probed.length > 0) parts.push('<span>含音画指标</span>')
+  }
+  if (job.applied) parts.push('<span>已落盘</span>')
   if (job.matched_session_reason || job.parent_followup) parts.push('<span>已续接</span>')
   $('detailMetaLine').innerHTML = parts.join('<span>·</span>')
 
@@ -573,7 +595,7 @@ function connectSse() {
     }
   })
 
-  for (const evtName of ['job_progress', 'job_agent', 'job_done', 'job_error', 'job_cancelled']) {
+  for (const evtName of ['job_progress', 'job_agent', 'job_done', 'job_error', 'job_cancelled', 'job_applied']) {
     es.addEventListener(evtName, e => {
       const data = JSON.parse(e.data)
       refreshIfSelected(data.job_id)
@@ -612,6 +634,7 @@ function bindEvents() {
   $('defaultEffortSelect').addEventListener('change', e => patchSettings({ default_effort: e.target.value }))
   $('defaultCountSelect').addEventListener('change', e => patchSettings({ default_count: e.target.value === 'auto' ? 'auto' : Number(e.target.value) }))
   $('defaultModeSelect').addEventListener('change', e => patchSettings({ default_mode: e.target.value }))
+  $('defaultPresetSelect').addEventListener('change', e => patchSettings({ default_preset: e.target.value }))
   $('defaultStrategySelect').addEventListener('change', e => patchSettings({ default_strategy: e.target.value }))
   $('synthesisEffortSelect').addEventListener('change', e => patchSettings({ synthesis_effort: e.target.value }))
   $('defaultModelSelect').addEventListener('change', e => patchSettings({ default_model: e.target.value }))
@@ -749,6 +772,21 @@ function bindEvents() {
   $('copyApplyCmdBtn').addEventListener('click', () => {
     const cmd = $('diffsCard').dataset.applyCmd
     if (cmd) { navigator.clipboard?.writeText(cmd); showToast('已复制') }
+  })
+
+  $('applyJobBtn').addEventListener('click', async () => {
+    if (!state.selectedJobId) return
+    const btn = $('applyJobBtn')
+    btn.disabled = true
+    try {
+      const res = await api(`/api/jobs/${encodeURIComponent(state.selectedJobId)}/apply`, { method: 'POST', body: '{}' })
+      showToast(`已落盘 ${res.applied.length} 个文件`)
+      await selectJob(state.selectedJobId)
+    } catch (err) {
+      showToast(err.message)
+    } finally {
+      btn.disabled = false
+    }
   })
 
   setInterval(() => {

@@ -4,6 +4,7 @@ const fs = require('node:fs')
 const http = require('node:http')
 const path = require('node:path')
 const { VALID_EFFORTS, VALID_MODES } = require('./config')
+const { listPresetSummaries } = require('./presets')
 const pkg = require('../package.json')
 
 const MIME_TYPES = {
@@ -154,6 +155,7 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
         models: models.length ? models : [settingsStore.get().default_model],
         valid_efforts: VALID_EFFORTS,
         valid_modes: VALID_MODES,
+        presets: listPresetSummaries(config.presetsFile),
         running_count: jobStore.countRunning(),
         settings: settingsStore.get(),
         credentials: creds,
@@ -194,7 +196,7 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
       try {
         const raw = await readBodyWithLimit(req, config.maxBodyBytes)
         const body = JSON.parse(raw)
-        const job = jobRunner.submit(body, { source: 'ui' })
+        const job = await jobRunner.submit(body, { source: 'ui' })
         return sendJson(res, 202, { job: jobRunner.formatJob(job) })
       } catch (err) {
         const status = err.code === 'PAYLOAD_TOO_LARGE' ? 413 : err.code === 'CONCURRENCY_LIMIT' ? 429 : 400
@@ -208,6 +210,24 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
       const job = jobStore.get(detailMatch[1])
       if (!job) return sendJson(res, 404, { error: 'Job not found' })
       return sendJson(res, 200, { job: jobRunner.formatJob(job) })
+    }
+
+    // Apply job changes from UI (local-only)
+    const applyMatch = pathname.match(/^\/api\/jobs\/([0-9a-f-]+)\/apply$/i)
+    if (req.method === 'POST' && applyMatch) {
+      try {
+        const raw = await readBodyWithLimit(req, 64 * 1024)
+        const body = raw ? JSON.parse(raw) : {}
+        const result = jobRunner.applyJob(applyMatch[1], {
+          files: body.files,
+          dryRun: Boolean(body.dry_run),
+          force: Boolean(body.force),
+        })
+        return sendJson(res, 200, result)
+      } catch (err) {
+        const status = err.code === 'CONFLICT' ? 409 : 400
+        return sendJson(res, status, { error: err.message, conflicts: err.conflicts })
+      }
     }
 
     // Cancel job

@@ -111,6 +111,7 @@ function loadConfig(overrides = {}) {
     dataDir,
     jobsFile: overrides.jobsFile || path.join(dataDir, 'jobs.json'),
     settingsFile: overrides.settingsFile || path.join(dataDir, 'settings.json'),
+    presetsFile: overrides.presetsFile || path.join(dataDir, 'presets.json'),
     cliMapsFile: overrides.cliMapsFile || path.join(dataDir, 'cli-maps.json'),
     magpieStateFile,
     maxBodyBytes: overrides.maxBodyBytes ?? parseIntOpt(env.DOT_MAX_BODY_BYTES, 2 * 1024 * 1024, { min: 1024, max: 64 * 1024 * 1024 }),
@@ -129,6 +130,7 @@ function loadConfig(overrides = {}) {
       panel_override: overrides.panelOverride ?? parseBoolOpt(env.DOT_PANEL_OVERRIDE, true),
       auto_match_session: overrides.autoMatchSession ?? parseBoolOpt(env.DOT_AUTO_MATCH_SESSION, true),
       default_strategy: VALID_STRATEGIES.includes(overrides.defaultStrategy || env.DOT_DEFAULT_STRATEGY) ? (overrides.defaultStrategy || env.DOT_DEFAULT_STRATEGY) : 'auto',
+      default_preset: String(overrides.defaultPreset || env.DOT_DEFAULT_PRESET || 'auto').trim() || 'auto',
       synthesis_effort: normalizeEffort(overrides.synthesisEffort || env.DOT_SYNTHESIS_EFFORT, 'low'),
     },
   }

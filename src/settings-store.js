@@ -108,6 +108,13 @@ class SettingsStore {
       }
       next.default_strategy = patch.default_strategy
     }
+    if (patch.default_preset !== undefined) {
+      const p = String(patch.default_preset || 'auto').trim()
+      if (!/^[a-zA-Z0-9_-]{1,40}$/.test(p)) {
+        throw new Error('default_preset must be "auto" or a valid preset name')
+      }
+      next.default_preset = p
+    }
     if (patch.synthesis_effort !== undefined) {
       if (!VALID_EFFORTS.includes(patch.synthesis_effort)) {
         throw new Error(`synthesis_effort must be one of: ${VALID_EFFORTS.join(', ')}`)

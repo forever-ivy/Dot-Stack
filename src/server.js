@@ -9,13 +9,18 @@ const { JobRunner } = require('./job-runner')
 const { createMcpHandler } = require('./mcp-handler')
 const { createUiServer, readBodyWithLimit } = require('./ui-server')
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost'])
+
 function createDotStack(overrides = {}) {
   const config = loadConfig(overrides)
+  if (!LOOPBACK_HOSTS.has(config.mcpHost) && process.env.DOT_ALLOW_NON_LOOPBACK !== 'true') {
+    throw new Error(`Refusing to bind MCP server to non-loopback host "${config.mcpHost}" because local workspace reading and dot_apply are enabled. Keep DOT_MCP_HOST=127.0.0.1.`)
+  }
   const settingsStore = new SettingsStore(config.settingsFile, config.defaultSettings)
   const jobStore = new JobStore(config.jobsFile, { maxJobs: config.maxJobs, ttlHours: config.jobTtlHours })
   const bridgeClient = overrides.bridgeClient || new BridgeClient({ host: config.bridgeHost, port: config.bridgePort })
-  const jobRunner = new JobRunner({ bridgeClient, jobStore, settingsStore })
-  const handleMcp = createMcpHandler({ jobRunner, jobStore, settingsStore })
+  const jobRunner = new JobRunner({ bridgeClient, jobStore, settingsStore, presetsFile: config.presetsFile })
+  const handleMcp = createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile: config.presetsFile })
 
   // MCP HTTP Server: strictly serves /mcp only (safe for Tailscale Funnel exposure surface)
   const mcpServer = http.createServer(async (req, res) => {
