@@ -1,0 +1,107 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: light dark;
+    --background: #ffffff;
+    --foreground: #09090b;
+    --card: #fafafa;
+    --card-foreground: #09090b;
+    --popover: #ffffff;
+    --popover-foreground: #09090b;
+    --primary: #18181b;
+    --primary-foreground: #fafafa;
+    --secondary: #f4f4f5;
+    --secondary-foreground: #18181b;
+    --muted: #f4f4f5;
+    --muted-foreground: #71717a;
+    --accent: #f4f4f5;
+    --accent-foreground: #18181b;
+    --destructive: #dc2626;
+    --destructive-soft: #fee2e2;
+    --destructive-foreground: #991b1b;
+    --border: #e4e4e7;
+    --input: #e4e4e7;
+    --ring: #18181b;
+
+    /* Chart semantic palette (shadcn neutral + emerald accent) */
+    --chart-cached: #d4d4d8;
+    --chart-uncached: #71717a;
+    --chart-output: #18181b;
+    --chart-emerald: #10b981;
+
+    --diff-add-bg: #ecfdf5;
+    --diff-add-fg: #065f46;
+    --diff-del-bg: #fef2f2;
+    --diff-del-fg: #991b1b;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --background: #09090b;
+      --foreground: #f4f4f5;
+      --card: #121215;
+      --card-foreground: #f4f4f5;
+      --popover: #141417;
+      --popover-foreground: #f4f4f5;
+      --primary: #fafafa;
+      --primary-foreground: #09090b;
+      --secondary: #1c1c21;
+      --secondary-foreground: #e4e4e7;
+      --muted: #18181c;
+      --muted-foreground: #a1a1aa;
+      --accent: #1f1f24;
+      --accent-foreground: #fafafa;
+      --destructive: #f87171;
+      --destructive-soft: rgba(127, 29, 29, 0.55);
+      --destructive-foreground: #fecaca;
+      --border: #27272a;
+      --input: #27272a;
+      --ring: #d4d4d8;
+
+      --chart-cached: #3f3f46;
+      --chart-uncached: #a1a1aa;
+      --chart-output: #fafafa;
+      --chart-emerald: #34d399;
+
+      --diff-add-bg: rgba(34, 197, 94, 0.14);
+      --diff-add-fg: #86efac;
+      --diff-del-bg: rgba(248, 113, 113, 0.14);
+      --diff-del-fg: #fca5a5;
+    }
+  }
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--border);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: "Geist", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: "Geist Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@keyframes statusPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+
+.animate-status-pulse {
+  animation: statusPulse 1.35s ease-in-out infinite;
+}

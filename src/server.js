@@ -1,11 +1,13 @@
 'use strict'
 
+const path = require('node:path')
 const http = require('node:http')
 const { loadConfig } = require('./config')
 const { SettingsStore } = require('./settings-store')
 const { JobStore } = require('./job-store')
 const { BridgeClient } = require('./bridge-client')
 const { JobRunner } = require('./job-runner')
+const { TokenStatsEngine } = require('./token-stats')
 const { createMcpHandler } = require('./mcp-handler')
 const { createUiServer, readBodyWithLimit, verifyLoopbackRequest } = require('./ui-server')
 
@@ -23,7 +25,12 @@ function createDotStack(overrides = {}) {
   const settingsStore = new SettingsStore(config.settingsFile, config.defaultSettings)
   const jobStore = new JobStore(config.jobsFile, { maxJobs: config.maxJobs, ttlHours: config.jobTtlHours })
   const bridgeClient = overrides.bridgeClient || new BridgeClient({ host: config.bridgeHost, port: config.bridgePort })
-  const jobRunner = new JobRunner({ bridgeClient, jobStore, settingsStore, presetsFile: config.presetsFile, dataDir: config.dataDir })
+  const tokenStats = new TokenStatsEngine({
+    ledgerFile: path.join(config.dataDir, 'token-ledger.json'),
+    magpieStateFile: config.magpieStateFile,
+    jobStore,
+  })
+  const jobRunner = new JobRunner({ bridgeClient, jobStore, settingsStore, presetsFile: config.presetsFile, dataDir: config.dataDir, tokenStats })
   const handleMcp = createMcpHandler({
     jobRunner,
     jobStore,
@@ -129,7 +136,7 @@ function createDotStack(overrides = {}) {
   })
 
   const uiServer = config.uiEnabled
-    ? createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsStore })
+    ? createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsStore, tokenStats })
     : null
 
   async function start() {

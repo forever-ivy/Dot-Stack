@@ -11,7 +11,12 @@ const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
 }
 
 const LOOPBACK_HOST_NAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
@@ -121,8 +126,8 @@ function readCredentialStatus(magpieStateFile) {
   }
 }
 
-function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsStore }) {
-  const uiDir = path.join(config.repoRoot, 'ui')
+function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsStore, tokenStats = null }) {
+  const uiDir = path.resolve(config.repoRoot, 'ui')
   const sseClients = new Set()
 
   const onRunnerEvent = evt => {
@@ -154,7 +159,12 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
   const server = http.createServer(async (req, res) => {
     const isMutatingWithJson =
       ((req.method === 'PATCH' || req.method === 'POST') && (req.url || '').startsWith('/api/settings')) ||
-      (req.method === 'POST' && ((req.url || '') === '/api/jobs' || /\/(apply|revert)(?:\?|$)/.test(req.url || '')))
+      (req.method === 'PATCH' && /^\/api\/jobs\/[0-9a-f-]+(?:\?|$)/i.test(req.url || '')) ||
+      (req.method === 'POST' && (
+        (req.url || '') === '/api/jobs' ||
+        (req.url || '').startsWith('/api/jobs/batch') ||
+        /\/(apply|revert)(?:\?|$)/.test(req.url || '')
+      ))
     const guard = verifyLoopbackRequest(req, {
       allowNonLoopback,
       requireJsonContentType: isMutatingWithJson,
@@ -166,13 +176,18 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
     const url = new URL(req.url || '/', 'http://127.0.0.1')
     const pathname = url.pathname
 
-    // Static assets
-    if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html' || pathname === '/styles.css' || pathname === '/app.js')) {
-      const fileName = pathname === '/' ? 'index.html' : pathname.slice(1)
-      const filePath = path.join(uiDir, fileName)
+    // Static assets (React + shadcn/ui production bundle inside ui/)
+    if (req.method === 'GET' && !pathname.startsWith('/api/')) {
+      const relName = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '')
+      const candidate = path.resolve(uiDir, relName)
+      if (candidate === uiDir || !candidate.startsWith(uiDir + path.sep)) {
+        return sendJson(res, 403, { error: 'Forbidden path' })
+      }
       try {
-        const data = fs.readFileSync(filePath)
-        const ext = path.extname(fileName)
+        const st = fs.statSync(candidate)
+        if (!st.isFile()) return sendJson(res, 404, { error: 'UI asset not found' })
+        const data = fs.readFileSync(candidate)
+        const ext = path.extname(candidate).toLowerCase()
         res.writeHead(200, {
           'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
           'Cache-Control': 'no-store',
@@ -182,6 +197,15 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
         sendJson(res, 404, { error: 'UI asset not found' })
       }
       return
+    }
+
+    // Token usage analytics
+    if (req.method === 'GET' && pathname === '/api/stats') {
+      const win = url.searchParams.get('window') || '24h'
+      const data = tokenStats
+        ? tokenStats.getAnalytics({ window: win })
+        : { window: win, kpis: {}, rolling_5h: {}, timeline: [], by_effort: [], by_model: [], recent_turns: [] }
+      return sendJson(res, 200, data)
     }
 
     // SSE stream
@@ -240,13 +264,31 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
 
     // Jobs list
     if (req.method === 'GET' && pathname === '/api/jobs') {
-      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 50))
-      const jobs = jobStore.list(limit).map(j => jobRunner.formatJobSummary(j))
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 100))
+      const includeArchived = url.searchParams.get('include_archived') !== 'false'
+      const jobs = jobStore.list(limit, { includeArchived }).map(j => jobRunner.formatJobSummary(j))
       return sendJson(res, 200, {
         running_count: jobStore.countRunning(),
         max_concurrency: settingsStore.get().max_concurrency,
         jobs,
       })
+    }
+
+    // Batch archive / unarchive / delete jobs
+    if (req.method === 'POST' && pathname === '/api/jobs/batch') {
+      try {
+        const raw = await readBodyWithLimit(req, 64 * 1024)
+        const body = raw ? JSON.parse(raw) : {}
+        const result = jobRunner.batchJobs({
+          action: body.action,
+          jobIds: body.job_ids,
+          filter: body.filter,
+        })
+        return sendJson(res, 200, result)
+      } catch (err) {
+        const status = err.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400
+        return sendJson(res, status, { error: err.message })
+      }
     }
 
     // Submit job from UI
@@ -262,12 +304,32 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
       }
     }
 
-    // Single job detail
+    // Single job detail / archive / delete
     const detailMatch = pathname.match(/^\/api\/jobs\/([0-9a-f-]+)$/i)
     if (req.method === 'GET' && detailMatch) {
       const job = jobStore.get(detailMatch[1])
       if (!job) return sendJson(res, 404, { error: 'Job not found' })
       return sendJson(res, 200, { job: jobRunner.formatJob(job) })
+    }
+    if (req.method === 'PATCH' && detailMatch) {
+      try {
+        const raw = await readBodyWithLimit(req, 16 * 1024)
+        const body = raw ? JSON.parse(raw) : {}
+        const result = jobRunner.archiveJob(detailMatch[1], Boolean(body.archived))
+        return sendJson(res, 200, result)
+      } catch (err) {
+        const status = err.code === 'NOT_FOUND' ? 404 : err.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400
+        return sendJson(res, status, { error: err.message })
+      }
+    }
+    if (req.method === 'DELETE' && detailMatch) {
+      try {
+        const result = jobRunner.deleteJob(detailMatch[1])
+        return sendJson(res, 200, result)
+      } catch (err) {
+        const status = err.code === 'NOT_FOUND' ? 404 : 400
+        return sendJson(res, status, { error: err.message })
+      }
     }
 
     // Apply job changes from UI (local-only)

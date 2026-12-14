@@ -15,6 +15,7 @@
     "start": "node ./bin/dot-mcp-server.js",
     "test": "node --test test/*.test.js",
     "status": "bash ./scripts/status.sh",
+    "build:ui": "npm --prefix web run build",
     "install:launchd": "bash ./scripts/install-launchd.sh",
     "uninstall:launchd": "bash ./scripts/uninstall-launchd.sh"
   }

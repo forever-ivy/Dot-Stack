@@ -122,6 +122,18 @@ class JobStore {
         job.finishedAt = job.finishedAt || new Date().toISOString()
         dirty = true
       }
+      if (job.status !== 'running' && Array.isArray(job.agents)) {
+        for (const a of job.agents) {
+          if (a && a.status === 'started') {
+            a.status = job.status === 'error' ? 'error' : 'interrupted'
+            a.completedAt = a.completedAt || job.finishedAt || new Date().toISOString()
+            if (a.duration_ms == null && a.startedAt && a.completedAt) {
+              a.duration_ms = Math.max(0, Date.parse(a.completedAt) - Date.parse(a.startedAt))
+            }
+            dirty = true
+          }
+        }
+      }
       if (job.args && Array.isArray(job.args.files)) {
         job.args = stripLargeFileContents(job.args)
         dirty = true
@@ -146,7 +158,7 @@ class JobStore {
 
     const entries = Object.values(this.jobs)
     for (const job of entries) {
-      if (job.status === 'running') continue
+      if (job.status === 'running' || job.archived) continue
       const ts = Date.parse(job.finishedAt || job.createdAt || '') || 0
       if (ts > 0 && now - ts > ttlMs) {
         delete this.jobs[job.id]
@@ -155,18 +167,33 @@ class JobStore {
       }
     }
 
-    const remaining = Object.values(this.jobs)
+    const activeRemaining = Object.values(this.jobs)
+      .filter(j => !j.archived)
       .sort((a, b) => (Date.parse(a.createdAt || '') || 0) - (Date.parse(b.createdAt || '') || 0))
 
-    if (remaining.length > this.maxJobs) {
-      const toRemove = remaining.length - this.maxJobs
+    if (activeRemaining.length > this.maxJobs) {
+      const toRemove = activeRemaining.length - this.maxJobs
       let removed = 0
-      for (const job of remaining) {
+      for (const job of activeRemaining) {
         if (removed >= toRemove) break
         if (job.status === 'running') continue
         delete this.jobs[job.id]
         this._deleteOffloadedChanges(job.id)
         removed++
+        changed = true
+      }
+    }
+
+    const archivedRemaining = Object.values(this.jobs)
+      .filter(j => Boolean(j.archived))
+      .sort((a, b) => (Date.parse(a.archivedAt || a.createdAt || '') || 0) - (Date.parse(b.archivedAt || b.createdAt || '') || 0))
+
+    if (archivedRemaining.length > this.maxJobs * 2) {
+      const toRemove = archivedRemaining.length - this.maxJobs * 2
+      for (let i = 0; i < toRemove; i++) {
+        const job = archivedRemaining[i]
+        delete this.jobs[job.id]
+        this._deleteOffloadedChanges(job.id)
         changed = true
       }
     }
@@ -201,8 +228,26 @@ class JobStore {
     return this._hydrateJob(existing)
   }
 
-  list(limit = 30) {
+  setArchived(id, archived = true) {
+    const existing = this.jobs[id]
+    if (!existing) return null
+    existing.archived = Boolean(archived)
+    existing.archivedAt = existing.archived ? new Date().toISOString() : null
+    this.save()
+    return this._hydrateJob(existing)
+  }
+
+  delete(id) {
+    if (!this.jobs[id]) return false
+    delete this.jobs[id]
+    this._deleteOffloadedChanges(id)
+    this.save()
+    return true
+  }
+
+  list(limit = 30, { includeArchived = true } = {}) {
     return Object.values(this.jobs)
+      .filter(j => includeArchived || !j.archived)
       .sort((a, b) => (Date.parse(b.createdAt || '') || 0) - (Date.parse(a.createdAt || '') || 0))
       .slice(0, limit)
   }

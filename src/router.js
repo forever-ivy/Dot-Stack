@@ -125,7 +125,7 @@ function findMatchingConversation({ prompt, files = [], sourcePaths = [], worksp
   const normRoot = workspaceRoot ? String(workspaceRoot).trim() : null
   const candidates = jobs
     .filter(j => {
-      if (!j || j.status !== 'done') return false
+      if (!j || j.status !== 'done' || j.archived) return false
       const fu = j.result?.followup
       const quarantined = Boolean(j.result?.model_downgrade?.quarantined)
       if ((!fu || !String(fu).startsWith('dot_')) && !quarantined) return false

@@ -202,32 +202,12 @@ async function runSingleSubagent({
   const effTimeouts = effectiveTimeoutsForEffort(spec.effort, { jobTimeoutMs, idleTimeoutMs })
 
   let raw
+  let dg
+  let recoveredFromModel = null
+  let didDowngradeRetry = false
   try {
-    raw = await invoke(() => bridgeClient.delegateStream(payload, {
-      signal,
-      jobTimeoutMs: effTimeouts.jobTimeoutMs,
-      idleTimeoutMs: effTimeouts.idleTimeoutMs,
-      onEvent: ev => {
-        if (ev.type === 'progress' && ev.text) {
-          onProgress?.(`[${spec.role}] ${ev.text}`)
-        }
-      },
-    }))
-  } catch (err) {
-    if (payload.followup && /上次任务不可用/.test(err?.message || '')) {
-      const recap = getHistoryRecap ? getHistoryRecap(payload.followup, spec.slug) : ''
-      const basePrompt = fallbackCleanPrompt || payload.prompt
-      const recoveredPrompt = recap
-        ? `${recap}${basePrompt}`.slice(0, 32000)
-        : basePrompt
-      const retryPayload = {
-        ...payload,
-        prompt: recoveredPrompt,
-        files: fallbackFullFiles || files,
-      }
-      delete retryPayload.followup
-      onFollowupRecovered?.(Boolean(recap), spec.slug)
-      raw = await invoke(() => bridgeClient.delegateStream(retryPayload, {
+    try {
+      raw = await invoke(() => bridgeClient.delegateStream(payload, {
         signal,
         jobTimeoutMs: effTimeouts.jobTimeoutMs,
         idleTimeoutMs: effTimeouts.idleTimeoutMs,
@@ -237,49 +217,74 @@ async function runSingleSubagent({
           }
         },
       }))
-    } else {
-      const failedAt = new Date().toISOString()
-      onStatus?.({
-        ...baseAgent,
-        status: 'error',
-        completedAt: failedAt,
-        duration_ms: Math.max(0, Date.parse(failedAt) - Date.parse(startedAt)),
-      })
-      throw err
-    }
-  }
-
-  let dg = detectModelDowngrade(spec.model, raw)
-  let recoveredFromModel = null
-  let didDowngradeRetry = false
-  if (dg.downgraded && antiDowngradeRetry) {
-    didDowngradeRetry = true
-    const firstDownModel = dg.toModel
-    onProgress?.(`[${spec.role}] 检测到上游降级 (${spec.model} -> ${firstDownModel})，正在切断旧链开启干净会话重试…`)
-    const recap = (payload.followup && getHistoryRecap) ? (getHistoryRecap(payload.followup, spec.slug) || '') : ''
-    const basePrompt = fallbackCleanPrompt || payload.prompt
-    const cleanPrompt = recap ? `${recap}${basePrompt}`.slice(0, 32000) : basePrompt
-    const cleanPayload = {
-      ...payload,
-      prompt: cleanPrompt,
-      files: fallbackFullFiles || files,
-    }
-    delete cleanPayload.followup
-    raw = await invoke(() => bridgeClient.delegateStream(cleanPayload, {
-      signal,
-      jobTimeoutMs: effTimeouts.jobTimeoutMs,
-      idleTimeoutMs: effTimeouts.idleTimeoutMs,
-      onEvent: ev => {
-        if (ev.type === 'progress' && ev.text) {
-          onProgress?.(`[${spec.role}] ${ev.text}`)
+    } catch (err) {
+      if (payload.followup && /上次任务不可用/.test(err?.message || '')) {
+        const recap = getHistoryRecap ? getHistoryRecap(payload.followup, spec.slug) : ''
+        const basePrompt = fallbackCleanPrompt || payload.prompt
+        const recoveredPrompt = recap
+          ? `${recap}${basePrompt}`.slice(0, 32000)
+          : basePrompt
+        const retryPayload = {
+          ...payload,
+          prompt: recoveredPrompt,
+          files: fallbackFullFiles || files,
         }
-      },
-    }))
-    dg = detectModelDowngrade(spec.model, raw)
-    if (!dg.downgraded) {
-      recoveredFromModel = firstDownModel
-      onProgress?.(`[${spec.role}] 新会话已恢复至 ${raw.model || spec.model}`)
+        delete retryPayload.followup
+        onFollowupRecovered?.(Boolean(recap), spec.slug)
+        raw = await invoke(() => bridgeClient.delegateStream(retryPayload, {
+          signal,
+          jobTimeoutMs: effTimeouts.jobTimeoutMs,
+          idleTimeoutMs: effTimeouts.idleTimeoutMs,
+          onEvent: ev => {
+            if (ev.type === 'progress' && ev.text) {
+              onProgress?.(`[${spec.role}] ${ev.text}`)
+            }
+          },
+        }))
+      } else {
+        throw err
+      }
     }
+
+    dg = detectModelDowngrade(spec.model, raw)
+    if (dg.downgraded && antiDowngradeRetry) {
+      didDowngradeRetry = true
+      const firstDownModel = dg.toModel
+      onProgress?.(`[${spec.role}] 检测到上游降级 (${spec.model} -> ${firstDownModel})，正在切断旧链开启干净会话重试…`)
+      const recap = (payload.followup && getHistoryRecap) ? (getHistoryRecap(payload.followup, spec.slug) || '') : ''
+      const basePrompt = fallbackCleanPrompt || payload.prompt
+      const cleanPrompt = recap ? `${recap}${basePrompt}`.slice(0, 32000) : basePrompt
+      const cleanPayload = {
+        ...payload,
+        prompt: cleanPrompt,
+        files: fallbackFullFiles || files,
+      }
+      delete cleanPayload.followup
+      raw = await invoke(() => bridgeClient.delegateStream(cleanPayload, {
+        signal,
+        jobTimeoutMs: effTimeouts.jobTimeoutMs,
+        idleTimeoutMs: effTimeouts.idleTimeoutMs,
+        onEvent: ev => {
+          if (ev.type === 'progress' && ev.text) {
+            onProgress?.(`[${spec.role}] ${ev.text}`)
+          }
+        },
+      }))
+      dg = detectModelDowngrade(spec.model, raw)
+      if (!dg.downgraded) {
+        recoveredFromModel = firstDownModel
+        onProgress?.(`[${spec.role}] 新会话已恢复至 ${raw.model || spec.model}`)
+      }
+    }
+  } catch (err) {
+    const failedAt = new Date().toISOString()
+    onStatus?.({
+      ...baseAgent,
+      status: (signal?.aborted || err?.code === 'ABORT_ERR') ? 'interrupted' : 'error',
+      completedAt: failedAt,
+      duration_ms: Math.max(0, Date.parse(failedAt) - Date.parse(startedAt)),
+    })
+    throw err
   }
 
   const effectiveAgentModel = dg.downgraded ? dg.toModel : (raw.model || spec.model)
@@ -447,24 +452,40 @@ async function executeLocalOrchestration({
         ? `${cleanStagePrompt}\n${deltaBase.cacheNotice}`.slice(0, 32000)
         : cleanStagePrompt
 
-      const out = await runSingleSubagent({
-        bridgeClient,
-        spec,
-        fullPrompt: stagePrompt,
-        fallbackCleanPrompt: cleanStagePrompt,
-        files: useStageDelta ? deltaBase.files : currentFiles,
-        fallbackFullFiles: currentFiles,
-        followup: cont.followup,
-        signal,
-        jobTimeoutMs,
-        idleTimeoutMs,
-        antiDowngradeRetry,
-        runWithStreamSlot,
-        getHistoryRecap,
-        onFollowupRecovered,
-        onStatus: onAgent,
-        onProgress,
-      })
+      let out
+      try {
+        out = await runSingleSubagent({
+          bridgeClient,
+          spec,
+          fullPrompt: stagePrompt,
+          fallbackCleanPrompt: cleanStagePrompt,
+          files: useStageDelta ? deltaBase.files : currentFiles,
+          fallbackFullFiles: currentFiles,
+          followup: cont.followup,
+          signal,
+          jobTimeoutMs,
+          idleTimeoutMs,
+          antiDowngradeRetry,
+          runWithStreamSlot,
+          getHistoryRecap,
+          onFollowupRecovered,
+          onStatus: onAgent,
+          onProgress,
+        })
+      } catch (stageErr) {
+        if (results.length > 0 && stageErr && typeof stageErr === 'object') {
+          stageErr.partialResult = {
+            summary: results.map(r => `## ${r.reply.role}\n\n${r.reply.content}`).join('\n\n'),
+            consolidated_summary: '',
+            subagent_replies: results.map(r => r.reply),
+            agents: results.map(r => r.agent),
+            changes: [],
+            diffs: [],
+            followup: null,
+          }
+        }
+        throw stageErr
+      }
       const filteredStage = filterEditableChanges(out.changes, editableSlotNames, readonlySlotNames)
       out.changes = filteredStage.kept
       out.ignoredReadonly = filteredStage.ignoredReadonly

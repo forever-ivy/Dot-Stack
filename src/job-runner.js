@@ -34,13 +34,31 @@ const {
 } = require('./context-packer')
 const { resolvePreset } = require('./presets')
 
+function finalizeStrandedAgents(agents, finalStatus, finishedAt) {
+  if (!Array.isArray(agents) || agents.length === 0) return agents || []
+  const finIso = finishedAt || new Date().toISOString()
+  return agents.map(a => {
+    if (!a || a.status !== 'started') return a
+    const dur = a.duration_ms != null
+      ? a.duration_ms
+      : (a.startedAt ? Math.max(0, Date.parse(finIso) - Date.parse(a.startedAt)) : null)
+    return {
+      ...a,
+      status: finalStatus === 'error' ? 'error' : 'interrupted',
+      completedAt: a.completedAt || finIso,
+      duration_ms: dur,
+    }
+  })
+}
+
 class JobRunner extends EventEmitter {
-  constructor({ bridgeClient, jobStore, settingsStore, presetsFile = null, dataDir = null }) {
+  constructor({ bridgeClient, jobStore, settingsStore, presetsFile = null, dataDir = null, tokenStats = null }) {
     super()
     this.bridgeClient = bridgeClient
     this.jobStore = jobStore
     this.settingsStore = settingsStore
     this.presetsFile = presetsFile
+    this.tokenStats = tokenStats
     this.mediaCacheFile = dataDir ? path.join(dataDir, 'media-cache.json') : null
     this.activeControllers = new Map()
     this.preparingCount = 0
@@ -555,18 +573,24 @@ class JobRunner extends EventEmitter {
       } catch (err) {
         const current = this.jobStore.get(jobId)
         if (!current) return
+        const finAt = current.finishedAt || new Date().toISOString()
+        const partial = err?.partialResult || current.result || null
         if (current.status === 'cancelled' || err?.code === 'ABORT_ERR') {
           const updated = this.jobStore.update(jobId, {
             status: 'cancelled',
+            agents: finalizeStrandedAgents(current.agents, 'cancelled', finAt),
+            ...(partial ? { result: partial } : {}),
             error: current.error || 'cancelled by user',
-            finishedAt: current.finishedAt || new Date().toISOString(),
+            finishedAt: finAt,
           })
           if (updated) this._emit('job_cancelled', this.formatJob(updated))
         } else {
           const updated = this.jobStore.update(jobId, {
             status: 'error',
+            agents: finalizeStrandedAgents(current.agents, 'error', finAt),
+            ...(partial ? { result: partial } : {}),
             error: err?.message || String(err),
-            finishedAt: new Date().toISOString(),
+            finishedAt: finAt,
           })
           if (updated) this._emit('job_error', this.formatJob(updated))
         }
@@ -812,19 +836,22 @@ class JobRunner extends EventEmitter {
     } catch (err) {
       const current = this.jobStore.get(jobId)
       if (!current) return
+      const finAt = current.finishedAt || new Date().toISOString()
       // Respect explicit cancel status
       if (current.status === 'cancelled' || err?.code === 'ABORT_ERR') {
         const updated = this.jobStore.update(jobId, {
           status: 'cancelled',
+          agents: finalizeStrandedAgents(current.agents, 'cancelled', finAt),
           error: current.error || 'cancelled by user',
-          finishedAt: current.finishedAt || new Date().toISOString(),
+          finishedAt: finAt,
         })
         if (updated) this._emit('job_cancelled', this.formatJob(updated))
       } else {
         const updated = this.jobStore.update(jobId, {
           status: 'error',
+          agents: finalizeStrandedAgents(current.agents, 'error', finAt),
           error: err?.message || String(err),
-          finishedAt: new Date().toISOString(),
+          finishedAt: finAt,
         })
         if (updated) this._emit('job_error', this.formatJob(updated))
       }
@@ -1065,15 +1092,86 @@ class JobRunner extends EventEmitter {
     if (job.status !== 'running') {
       return { ok: false, status: job.status, job_id: jobId, message: `Job is already ${job.status}` }
     }
+    const finAt = new Date().toISOString()
     this.jobStore.update(jobId, {
       status: 'cancelled',
+      agents: finalizeStrandedAgents(job.agents, 'cancelled', finAt),
       error: reason,
-      finishedAt: new Date().toISOString(),
+      finishedAt: finAt,
     })
     const ctl = this.activeControllers.get(jobId)
     if (ctl) ctl.abort()
     this._emit('job_cancelled', this.formatJob(this.jobStore.get(jobId)))
     return { ok: true, status: 'cancelled', job_id: jobId }
+  }
+
+  archiveJob(jobId, archived = true) {
+    const updated = this.jobStore.setArchived(jobId, Boolean(archived))
+    if (!updated) {
+      const err = new Error(`Unknown job_id: ${jobId}`)
+      err.code = 'NOT_FOUND'
+      throw err
+    }
+    const formatted = this.formatJob(updated)
+    this._emit('job_updated', formatted)
+    return { ok: true, job_id: jobId, archived: formatted.archived, job: formatted }
+  }
+
+  deleteJob(jobId) {
+    const existing = this.jobStore.get(jobId)
+    if (!existing) {
+      const err = new Error(`Unknown job_id: ${jobId}`)
+      err.code = 'NOT_FOUND'
+      throw err
+    }
+    if (existing.status === 'running') {
+      const ctl = this.activeControllers.get(jobId)
+      if (ctl) ctl.abort()
+      this.activeControllers.delete(jobId)
+    }
+    this.jobStore.delete(jobId)
+    this._emit('job_deleted', { job_id: jobId })
+    return { ok: true, job_id: jobId }
+  }
+
+  batchJobs({ action, jobIds = null, filter = null } = {}) {
+    if (!['archive', 'unarchive', 'delete'].includes(action)) {
+      throw new Error('action must be one of: archive, unarchive, delete')
+    }
+    let targets = []
+    if (Array.isArray(jobIds) && jobIds.length > 0) {
+      targets = jobIds
+        .map(id => this.jobStore.jobs[String(id)])
+        .filter(Boolean)
+    } else if (filter) {
+      const all = Object.values(this.jobStore.jobs || {})
+      if (filter === 'error') {
+        targets = all.filter(j => !j.archived && j.status !== 'running' && ['error', 'cancelled', 'interrupted'].includes(j.status))
+      } else if (filter === 'archived') {
+        targets = all.filter(j => Boolean(j.archived) && j.status !== 'running')
+      } else if (filter === 'done') {
+        targets = all.filter(j => !j.archived && j.status === 'done')
+      } else {
+        throw new Error('filter must be one of: error, archived, done')
+      }
+    } else {
+      throw new Error('Either job_ids or filter is required')
+    }
+
+    const affectedIds = []
+    for (const j of targets) {
+      if (action === 'archive') {
+        this.archiveJob(j.id, true)
+        affectedIds.push(j.id)
+      } else if (action === 'unarchive') {
+        this.archiveJob(j.id, false)
+        affectedIds.push(j.id)
+      } else if (action === 'delete') {
+        this.deleteJob(j.id)
+        affectedIds.push(j.id)
+      }
+    }
+    return { ok: true, action, count: affectedIds.length, affected_ids: affectedIds }
   }
 
   cancelAll(reason = 'server shutting down') {
@@ -1102,7 +1200,10 @@ class JobRunner extends EventEmitter {
     const lastEventTs = Date.parse(job.lastEventAt || job.startedAt || job.createdAt || '') || startTs
     const lastEventSecondsAgo = job.status === 'running' ? Math.max(0, Math.round((now - lastEventTs) / 1000)) : 0
 
-    const agents = Array.isArray(job.agents) ? job.agents : []
+    const rawAgents = Array.isArray(job.agents) ? job.agents : []
+    const agents = job.status === 'running'
+      ? rawAgents
+      : finalizeStrandedAgents(rawAgents, job.status, job.finishedAt)
     const agentsCompleted = agents.filter(a => a.status === 'completed').length
 
     const showFull = includeFullContent !== undefined
@@ -1143,6 +1244,8 @@ class JobRunner extends EventEmitter {
       job_id: job.id,
       source: job.source || 'mcp',
       status: job.status,
+      archived: Boolean(job.archived),
+      archived_at: job.archivedAt || null,
       created_at: job.createdAt,
       finished_at: job.finishedAt || null,
       elapsed_seconds: elapsedSeconds,
@@ -1166,6 +1269,7 @@ class JobRunner extends EventEmitter {
       parent_followup: job.args?.followup || null,
       workspace_root: job.workspaceRoot || null,
       packing_report: job.packingReport || null,
+      token_usage: this.tokenStats ? this.tokenStats.getJobUsage(job) : (job.tokenUsage || null),
       applied: job.applied || null,
       reverted: job.reverted || null,
       can_apply: Boolean(job.status === 'done' && job.workspaceRoot && job.localFileMap && hasStoredChanges),
@@ -1187,6 +1291,8 @@ class JobRunner extends EventEmitter {
       job_id: f.job_id,
       source: f.source,
       status: f.status,
+      archived: f.archived,
+      archived_at: f.archived_at,
       elapsed_seconds: f.elapsed_seconds,
       effort: f.effort,
       count: f.count,
