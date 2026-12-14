@@ -27,6 +27,7 @@ const {
 } = require('./orchestrator')
 const {
   packWorkspaceContext,
+  buildDeltaReadonlyPayload,
   resolveWorkspaceRoot,
   resolveInsideWorkspace,
   sha256,
@@ -34,12 +35,13 @@ const {
 const { resolvePreset } = require('./presets')
 
 class JobRunner extends EventEmitter {
-  constructor({ bridgeClient, jobStore, settingsStore, presetsFile = null }) {
+  constructor({ bridgeClient, jobStore, settingsStore, presetsFile = null, dataDir = null }) {
     super()
     this.bridgeClient = bridgeClient
     this.jobStore = jobStore
     this.settingsStore = settingsStore
     this.presetsFile = presetsFile
+    this.mediaCacheFile = dataDir ? path.join(dataDir, 'media-cache.json') : null
     this.activeControllers = new Map()
     this.preparingCount = 0
     this.activeUpstreamStreams = 0
@@ -130,6 +132,7 @@ class JobRunner extends EventEmitter {
       includeRepoMap: Boolean(rawArgs.include_repo_map),
       mediaPaths,
       commandOutputs,
+      mediaCacheFile: this.mediaCacheFile,
     })
 
     const files = packed.files
@@ -243,6 +246,18 @@ class JobRunner extends EventEmitter {
       }
     }
     const parentRoleFollowups = (!quarantinedRecapAnchor && parentJob?.result?.role_followups) || null
+    let parentSentHashes = null
+    if (!quarantinedRecapAnchor && parentJob) {
+      if (parentJob.sentFileHashes && typeof parentJob.sentFileHashes === 'object') {
+        parentSentHashes = parentJob.sentFileHashes
+      } else if (parentJob.localFileMap && typeof parentJob.localFileMap === 'object') {
+        parentSentHashes = Object.fromEntries(
+          Object.entries(parentJob.localFileMap)
+            .filter(([, v]) => v?.sha256)
+            .map(([k, v]) => [k, v.sha256]),
+        )
+      }
+    }
 
     // Preset resolution (when caller or panel selects a preset and explicit subagents[] aren't passed)
     const explicitSubagents = Array.isArray(rawArgs.subagents) && rawArgs.subagents.length > 0
@@ -345,6 +360,8 @@ class JobRunner extends EventEmitter {
       matchedSessionReason,
       workspaceRoot: packed.workspaceRoot,
       localFileMap: packed.localFileMap,
+      sentFileHashes: packed.sentFileHashes,
+      parentSentHashes,
       editableSlotNames: packed.editableSlotNames,
       readonlySlotNames: packed.readonlySlotNames,
       sourcePaths: packed.sourcePaths,
@@ -422,6 +439,9 @@ class JobRunner extends EventEmitter {
         },
         workspaceRoot: norm.workspaceRoot,
         localFileMap: norm.localFileMap,
+        sentFileHashes: norm.parentSentHashes
+          ? { ...norm.parentSentHashes, ...(norm.sentFileHashes || {}) }
+          : norm.sentFileHashes,
         packingReport: norm.packingReport,
         applied: null,
         progress: [],
@@ -457,6 +477,8 @@ class JobRunner extends EventEmitter {
           files: norm.files,
           editableSlotNames: norm.editableSlotNames,
           readonlySlotNames: norm.readonlySlotNames,
+          currentFileHashes: norm.sentFileHashes,
+          parentSentHashes: norm.parentSentHashes,
           followup: norm.followup,
           parentRoleFollowups: norm.parentRoleFollowups,
           synthesize: norm.synthesize,
@@ -502,9 +524,17 @@ class JobRunner extends EventEmitter {
               roleFollowupsUsed: orchestrated.role_followups_used || null,
             }
           : undefined
+        const nextPacking = (currentJob?.packingReport && orchestrated.delta_saved_bytes > 0)
+          ? {
+              ...currentJob.packingReport,
+              delta_deduped_count: (orchestrated.delta_deduped_files || []).length,
+              delta_saved_kb: Math.round((orchestrated.delta_saved_bytes / 1024) * 10) / 10,
+            }
+          : currentJob?.packingReport
         const updated = this.jobStore.update(jobId, {
           status: 'done',
           ...(nextArgs ? { args: nextArgs } : {}),
+          ...(nextPacking ? { packingReport: nextPacking } : {}),
           agents: orchestrated.agents,
           result: orchestrated,
           lastEventAt: new Date().toISOString(),
@@ -551,10 +581,26 @@ class JobRunner extends EventEmitter {
     const scopedPrompt = scopeNotice
       ? `${baseBranchBPrompt}\n${scopeNotice}`.slice(0, 32000)
       : baseBranchBPrompt
-    const bridgePrompt = decoratePromptForSubagentReplies(scopedPrompt, {
+    const fullThreadPrompt = decoratePromptForSubagentReplies(scopedPrompt, {
       enabled: norm.structuredReplies,
       count: norm.count,
     })
+
+    const delta = (norm.followup && norm.parentSentHashes)
+      ? buildDeltaReadonlyPayload({
+          fullFiles: norm.files,
+          editableSlotNames: norm.editableSlotNames,
+          currentFileHashes: norm.sentFileHashes,
+          parentSentHashes: norm.parentSentHashes,
+        })
+      : { files: norm.files, dedupedNames: [], savedBytes: 0, cacheNotice: '' }
+
+    const bridgePrompt = delta.dedupedNames.length > 0
+      ? decoratePromptForSubagentReplies(`${scopedPrompt}\n${delta.cacheNotice}`.slice(0, 32000), {
+          enabled: norm.structuredReplies,
+          count: norm.count,
+        })
+      : fullThreadPrompt
 
     const bridgePayload = {
       prompt: bridgePrompt,
@@ -562,9 +608,10 @@ class JobRunner extends EventEmitter {
       model: norm.model,
       effort: norm.appliedEffort,
       mode: norm.mode,
-      files: norm.files,
+      files: delta.files,
     }
     if (norm.followup) bridgePayload.followup = norm.followup
+    let usedFullFallbackFiles = false
 
     const branchBTimeouts = effectiveTimeoutsForEffort(norm.appliedEffort, {
       jobTimeoutMs: norm.settings.job_timeout_ms,
@@ -620,11 +667,12 @@ class JobRunner extends EventEmitter {
       } catch (firstErr) {
         // Seamless recovery when upstream bridge rejects an expired/consumed followup chain
         if (bridgePayload.followup && /上次任务不可用/.test(firstErr?.message || '')) {
+          usedFullFallbackFiles = true
           const recap = buildLocalHistoryRecap(bridgePayload.followup, Object.values(this.jobStore.jobs || {}))
           const recoveredPrompt = recap
-            ? `${recap}${bridgePayload.prompt}`.slice(0, 32000)
-            : bridgePayload.prompt
-          const retryPayload = { ...bridgePayload, prompt: recoveredPrompt }
+            ? `${recap}${fullThreadPrompt}`.slice(0, 32000)
+            : fullThreadPrompt
+          const retryPayload = { ...bridgePayload, prompt: recoveredPrompt, files: norm.files }
           delete retryPayload.followup
           const job = this.jobStore.get(jobId)
           if (job) {
@@ -656,8 +704,9 @@ class JobRunner extends EventEmitter {
         const recap = bridgePayload.followup
           ? buildLocalHistoryRecap(bridgePayload.followup, Object.values(this.jobStore.jobs || {}))
           : ''
-        const cleanPrompt = recap ? `${recap}${bridgePayload.prompt}`.slice(0, 32000) : bridgePayload.prompt
-        const cleanPayload = { ...bridgePayload, prompt: cleanPrompt }
+        usedFullFallbackFiles = true
+        const cleanPrompt = recap ? `${recap}${fullThreadPrompt}`.slice(0, 32000) : fullThreadPrompt
+        const cleanPayload = { ...bridgePayload, prompt: cleanPrompt, files: norm.files }
         delete cleanPayload.followup
         rawResult = await this._runWithUpstreamSlot(
           () => this.bridgeClient.delegateStream(cleanPayload, streamOpts),
@@ -730,8 +779,19 @@ class JobRunner extends EventEmitter {
         requestedEffort: rawResult.requestedEffort || norm.appliedEffort,
       }
 
+      const curJobForPack = this.jobStore.get(jobId)
+      const finalPackingReport = (!usedFullFallbackFiles && delta.savedBytes > 0 && curJobForPack?.packingReport)
+        ? {
+            ...curJobForPack.packingReport,
+            delta_deduped_count: delta.dedupedNames.length,
+            delta_saved_kb: Math.round((delta.savedBytes / 1024) * 10) / 10,
+          }
+        : curJobForPack?.packingReport
+
       const updated = this.jobStore.update(jobId, {
         status: 'done',
+        ...(finalPackingReport ? { packingReport: finalPackingReport } : {}),
+        ...(usedFullFallbackFiles ? { sentFileHashes: norm.sentFileHashes } : {}),
         agents: finalAgents,
         result: enrichedResult,
         lastEventAt: new Date().toISOString(),

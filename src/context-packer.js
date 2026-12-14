@@ -8,6 +8,8 @@ const { probeMediaFiles } = require('./media-probe')
 
 const MAX_BRIDGE_FILES = 20
 const SAFE_TOTAL_BYTES = 500 * 1024 // Leave 12 KB headroom under bridge's 512 KB cap
+const REPO_MAP_CACHE_TTL_MS = 5000
+const repoMapCache = new Map()
 const IGNORED_DIRS = new Set([
   '.git', 'node_modules', 'dist', 'build', '.next', '.nuxt', '.cache',
   'coverage', '__pycache__', '.venv', 'venv', 'target', '.idea', '.vscode',
@@ -103,6 +105,11 @@ function extractSymbols(content, ext) {
 }
 
 function generateRepoMap(realRoot, { maxFiles = 180, maxBytes = 20 * 1024 } = {}) {
+  const cacheKey = `${realRoot}::${maxFiles}::${maxBytes}`
+  const hit = repoMapCache.get(cacheKey)
+  if (hit && (Date.now() - hit.ts) <= REPO_MAP_CACHE_TTL_MS) {
+    return hit.text
+  }
   const lines = [`# Repo Map (${path.basename(realRoot)})`]
   let count = 0
 
@@ -146,6 +153,10 @@ function generateRepoMap(realRoot, { maxFiles = 180, maxBytes = 20 * 1024 } = {}
   let text = lines.join('\n') + '\n'
   if (Buffer.byteLength(text) > maxBytes) {
     text = truncateHeadTail(text, maxBytes).text
+  }
+  repoMapCache.set(cacheKey, { ts: Date.now(), text })
+  if (repoMapCache.size > 24) {
+    repoMapCache.delete(repoMapCache.keys().next().value)
   }
   return text
 }
@@ -221,6 +232,7 @@ async function packWorkspaceContext({
   commandOutputs = [],
   maxTotalBytes = SAFE_TOTAL_BYTES,
   mediaTimeoutMs = 25000,
+  mediaCacheFile = null,
 } = {}) {
   const hasLocalArgs = Boolean(
     workspaceRoot ||
@@ -234,10 +246,15 @@ async function packWorkspaceContext({
 
   if (!hasLocalArgs) {
     const slotNames = inlineFiles.map(f => String(f.name || '').trim()).filter(Boolean)
+    const sentFileHashes = {}
+    for (const f of inlineFiles) {
+      if (f?.name) sentFileHashes[f.name] = sha256(String(f.content || ''))
+    }
     return {
       files: inlineFiles,
       workspaceRoot: null,
       localFileMap: null,
+      sentFileHashes: Object.keys(sentFileHashes).length ? sentFileHashes : null,
       editableSlotNames: slotNames,
       readonlySlotNames: [],
       sourcePaths: slotNames,
@@ -275,6 +292,10 @@ async function packWorkspaceContext({
     const snap = readTextSnapshot(info.absPath, { allowMissing: false })
     resolvedReadonly.push({ ...info, content: snap.content })
   }
+
+  // Sort deterministically by relative path to maximize prompt prefix-cache stability across turns
+  resolvedEditable.sort((a, b) => a.relPath.localeCompare(b.relPath))
+  resolvedReadonly.sort((a, b) => a.relPath.localeCompare(b.relPath))
 
   // Compute basename frequencies across all file inputs to disambiguate cleanly
   const baseCounts = new Map()
@@ -318,18 +339,22 @@ async function packWorkspaceContext({
     const diffText = getGitDiffSnapshot(realRoot)
     if (diffText) {
       const name = allocateUniqueName('git_diff.patch', new Map(), usedNames)
-      evidenceItems.push({ name, content: diffText, priority: 2, editable: false })
+      evidenceItems.push({ name, content: diffText, priority: 2, editable: false, volatile: true })
     }
   }
 
   let mediaProbed = []
+  let mediaCacheHits = 0
   if (mediaPaths.length > 0 && realRoot) {
-    const resolvedMedia = mediaPaths.map(p => resolveInsideWorkspace(realRoot, p, { allowMissing: false }).absPath)
-    const probe = await probeMediaFiles(resolvedMedia, { timeoutMs: mediaTimeoutMs })
+    const resolvedMedia = mediaPaths
+      .map(p => resolveInsideWorkspace(realRoot, p, { allowMissing: false }).absPath)
+      .sort()
+    const probe = await probeMediaFiles(resolvedMedia, { timeoutMs: mediaTimeoutMs, cacheFile: mediaCacheFile })
     if (probe && probe.text) {
       mediaProbed = probe.probed
+      mediaCacheHits = probe.cacheHits || 0
       const name = allocateUniqueName('media_metrics.txt', new Map(), usedNames)
-      evidenceItems.push({ name, content: probe.text, priority: 2, editable: false })
+      evidenceItems.push({ name, content: probe.text, priority: 2, editable: false, stable: true })
     }
   }
 
@@ -338,13 +363,13 @@ async function packWorkspaceContext({
     if (!co || typeof co.content !== 'string' || !co.content.trim()) continue
     const rawName = String(co.name || `command_output_${i + 1}.log`)
     const name = allocateUniqueName(rawName, new Map(), usedNames)
-    evidenceItems.push({ name, content: co.content, priority: 2, editable: false })
+    evidenceItems.push({ name, content: co.content, priority: 2, editable: false, volatile: true })
   }
 
   if (includeRepoMap && realRoot) {
     const mapText = generateRepoMap(realRoot)
     const name = allocateUniqueName('repo_map.txt', new Map(), usedNames)
-    evidenceItems.push({ name, content: mapText, priority: 3, editable: false })
+    evidenceItems.push({ name, content: mapText, priority: 3, editable: false, stable: true })
   }
 
   // Tier 3: Readonly files (bundle into context_bundle.txt if total slots would exceed 20)
@@ -440,9 +465,24 @@ async function packWorkspaceContext({
     currentBytes = totalBytesOf(allItems)
   }
 
+  // Order slots static-first -> editable -> volatile-last to maximize prompt prefix block cache alignment
+  const stableEvidence = evidenceItems.filter(i => !i.volatile)
+  const volatileEvidence = evidenceItems.filter(i => i.volatile)
+  const orderedForCache = [
+    ...readonlyItems,
+    ...stableEvidence,
+    ...editableItems,
+    ...inlineItems,
+    ...volatileEvidence,
+  ]
+
   // Final safety drop if empty/tiny residual still slightly exceeds cap
-  const keptItems = allItems.filter(item => item.editable || item.content.length > 0)
+  const keptItems = orderedForCache.filter(item => item.editable || item.content.length > 0)
   const finalFiles = keptItems.map(item => ({ name: item.name, content: item.content }))
+  const sentFileHashes = {}
+  for (const f of finalFiles) {
+    sentFileHashes[f.name] = sha256(f.content)
+  }
   const editableSlotNames = keptItems.filter(item => item.editable).map(item => item.name)
   const readonlySlotNames = keptItems.filter(item => !item.editable).map(item => item.name)
   const sourcePaths = [
@@ -463,6 +503,7 @@ async function packWorkspaceContext({
     included_git_diff: Boolean(includeGitDiff && evidenceItems.some(i => i.name.includes('git_diff'))),
     included_repo_map: Boolean(includeRepoMap && evidenceItems.some(i => i.name.includes('repo_map'))),
     media_probed: mediaProbed,
+    media_cache_hits: mediaCacheHits,
     truncated,
   }
 
@@ -470,10 +511,55 @@ async function packWorkspaceContext({
     files: finalFiles,
     workspaceRoot: realRoot,
     localFileMap: Object.keys(localFileMap).length ? localFileMap : null,
+    sentFileHashes: Object.keys(sentFileHashes).length ? sentFileHashes : null,
     editableSlotNames,
     readonlySlotNames,
     sourcePaths,
     packingReport,
+  }
+}
+
+function buildDeltaReadonlyPayload({
+  fullFiles = [],
+  editableSlotNames = [],
+  currentFileHashes = null,
+  parentSentHashes = null,
+  minDedupBytes = 512,
+} = {}) {
+  if (!parentSentHashes || typeof parentSentHashes !== 'object' || !Array.isArray(fullFiles) || fullFiles.length === 0) {
+    return { files: fullFiles, dedupedNames: [], savedBytes: 0, cacheNotice: '' }
+  }
+  const editableSet = new Set(editableSlotNames || [])
+  const deltaFiles = []
+  const dedupedNames = []
+  let savedBytes = 0
+
+  for (const f of fullFiles) {
+    const bytes = Buffer.byteLength(f.content || '')
+    const curHash = (currentFileHashes && currentFileHashes[f.name]) || sha256(f.content || '')
+    if (!editableSet.has(f.name) && bytes >= minDedupBytes && parentSentHashes[f.name] === curHash) {
+      dedupedNames.push(f.name)
+      savedBytes += bytes
+    } else {
+      deltaFiles.push(f)
+    }
+  }
+
+  if (dedupedNames.length === 0) {
+    return { files: fullFiles, dedupedNames: [], savedBytes: 0, cacheNotice: '' }
+  }
+
+  const cacheNotice = [
+    '',
+    '[Thread Context Cache Hit]',
+    `Unchanged read-only files already in this thread's earlier turn (verified identical SHA-256 on disk — use their full contents from earlier in this thread, including when briefing subagents): ${dedupedNames.join(', ')}`,
+  ].join('\n')
+
+  return {
+    files: deltaFiles,
+    dedupedNames,
+    savedBytes,
+    cacheNotice,
   }
 }
 
@@ -484,5 +570,6 @@ module.exports = {
   getGitDiffSnapshot,
   truncateHeadTail,
   packWorkspaceContext,
+  buildDeltaReadonlyPayload,
   sha256,
 }

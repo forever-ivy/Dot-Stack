@@ -1,7 +1,76 @@
 'use strict'
 
+const fs = require('node:fs')
 const { execFile } = require('node:child_process')
 const path = require('node:path')
+const { atomicWriteJson } = require('./config')
+
+const memoryMediaCache = new Map()
+const MAX_MEDIA_CACHE_ENTRIES = 64
+
+function makeMediaCacheKey(absPath) {
+  try {
+    const real = fs.realpathSync(absPath)
+    const st = fs.statSync(real)
+    return `${real}::${st.size}::${Math.trunc(st.mtimeMs)}`
+  } catch {
+    return null
+  }
+}
+
+function readDiskMediaCache(cacheFile) {
+  if (!cacheFile) return {}
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'))
+    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function lookupMediaCache(cacheKey, cacheFile) {
+  if (!cacheKey) return null
+  if (memoryMediaCache.has(cacheKey)) {
+    return memoryMediaCache.get(cacheKey)
+  }
+  const disk = readDiskMediaCache(cacheFile)
+  const hit = disk[cacheKey]
+  if (hit && hit.ok && typeof hit.text === 'string') {
+    memoryMediaCache.set(cacheKey, hit)
+    return hit
+  }
+  return null
+}
+
+function storeMediaCache(cacheKey, value, cacheFile) {
+  if (!cacheKey || !value?.ok) return
+  const record = {
+    name: value.name,
+    ok: true,
+    duration: value.duration ?? null,
+    text: value.text,
+    cachedAt: Date.now(),
+  }
+  memoryMediaCache.delete(cacheKey)
+  memoryMediaCache.set(cacheKey, record)
+  if (memoryMediaCache.size > MAX_MEDIA_CACHE_ENTRIES) {
+    const oldest = memoryMediaCache.keys().next().value
+    memoryMediaCache.delete(oldest)
+  }
+  if (!cacheFile) return
+  try {
+    const disk = readDiskMediaCache(cacheFile)
+    disk[cacheKey] = record
+    const keys = Object.keys(disk)
+    if (keys.length > MAX_MEDIA_CACHE_ENTRIES) {
+      keys
+        .sort((a, b) => (disk[a]?.cachedAt || 0) - (disk[b]?.cachedAt || 0))
+        .slice(0, keys.length - MAX_MEDIA_CACHE_ENTRIES)
+        .forEach(k => delete disk[k])
+    }
+    atomicWriteJson(cacheFile, disk)
+  } catch {}
+}
 
 function runExec(cmd, args, { timeoutMs = 25000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -34,8 +103,14 @@ function parseFrameRate(rateStr) {
   return Math.round((num / den) * 100) / 100
 }
 
-async function probeMediaFile(absPath, { timeoutMs = 25000 } = {}) {
+async function probeMediaFile(absPath, { timeoutMs = 25000, cacheFile = null } = {}) {
   const name = path.basename(absPath)
+  const cacheKey = makeMediaCacheKey(absPath)
+  const cached = lookupMediaCache(cacheKey, cacheFile)
+  if (cached) {
+    return { ...cached, name, cached: true }
+  }
+
   const lines = [`=== MEDIA PROBE: ${name} ===`]
 
   let probeJson
@@ -143,19 +218,22 @@ async function probeMediaFile(absPath, { timeoutMs = 25000 } = {}) {
     }
   }
 
-  return { name, ok: true, duration, text: lines.join('\n') }
+  const out = { name, ok: true, cached: false, duration, text: lines.join('\n') }
+  storeMediaCache(cacheKey, out, cacheFile)
+  return out
 }
 
-async function probeMediaFiles(absPaths, { timeoutMs = 25000 } = {}) {
+async function probeMediaFiles(absPaths, { timeoutMs = 25000, cacheFile = null } = {}) {
   if (!Array.isArray(absPaths) || absPaths.length === 0) return null
   const results = []
   for (const p of absPaths.slice(0, 4)) {
-    results.push(await probeMediaFile(p, { timeoutMs }))
+    results.push(await probeMediaFile(p, { timeoutMs, cacheFile }))
   }
   return {
-    probed: results.map(r => ({ name: r.name, ok: r.ok, duration: r.duration ?? null })),
+    probed: results.map(r => ({ name: r.name, ok: r.ok, cached: Boolean(r.cached), duration: r.duration ?? null })),
+    cacheHits: results.filter(r => r.cached).length,
     text: results.map(r => r.text).join('\n\n') + '\n',
   }
 }
 
-module.exports = { probeMediaFile, probeMediaFiles }
+module.exports = { probeMediaFile, probeMediaFiles, memoryMediaCache }

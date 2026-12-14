@@ -2,6 +2,7 @@
 
 const { VALID_EFFORTS, VALID_MODES, clampEffortToCap, effectiveTimeoutsForEffort, detectModelDowngrade } = require('./config')
 const { buildDiffsForChanges } = require('./diff')
+const { buildDeltaReadonlyPayload } = require('./context-packer')
 
 const VALID_STRATEGIES = ['auto', 'cloud', 'parallel', 'pipeline']
 
@@ -158,7 +159,9 @@ async function runSingleSubagent({
   bridgeClient,
   spec,
   fullPrompt,
+  fallbackCleanPrompt = null,
   files,
+  fallbackFullFiles = null,
   followup,
   signal,
   jobTimeoutMs,
@@ -213,10 +216,15 @@ async function runSingleSubagent({
   } catch (err) {
     if (payload.followup && /上次任务不可用/.test(err?.message || '')) {
       const recap = getHistoryRecap ? getHistoryRecap(payload.followup, spec.slug) : ''
+      const basePrompt = fallbackCleanPrompt || payload.prompt
       const recoveredPrompt = recap
-        ? `${recap}${payload.prompt}`.slice(0, 32000)
-        : payload.prompt
-      const retryPayload = { ...payload, prompt: recoveredPrompt }
+        ? `${recap}${basePrompt}`.slice(0, 32000)
+        : basePrompt
+      const retryPayload = {
+        ...payload,
+        prompt: recoveredPrompt,
+        files: fallbackFullFiles || files,
+      }
       delete retryPayload.followup
       onFollowupRecovered?.(Boolean(recap), spec.slug)
       raw = await invoke(() => bridgeClient.delegateStream(retryPayload, {
@@ -249,8 +257,13 @@ async function runSingleSubagent({
     const firstDownModel = dg.toModel
     onProgress?.(`[${spec.role}] 检测到上游降级 (${spec.model} -> ${firstDownModel})，正在切断旧链开启干净会话重试…`)
     const recap = (payload.followup && getHistoryRecap) ? (getHistoryRecap(payload.followup, spec.slug) || '') : ''
-    const cleanPrompt = recap ? `${recap}${payload.prompt}`.slice(0, 32000) : payload.prompt
-    const cleanPayload = { ...payload, prompt: cleanPrompt }
+    const basePrompt = fallbackCleanPrompt || payload.prompt
+    const cleanPrompt = recap ? `${recap}${basePrompt}`.slice(0, 32000) : basePrompt
+    const cleanPayload = {
+      ...payload,
+      prompt: cleanPrompt,
+      files: fallbackFullFiles || files,
+    }
     delete cleanPayload.followup
     raw = await invoke(() => bridgeClient.delegateStream(cleanPayload, {
       signal,
@@ -364,6 +377,8 @@ async function executeLocalOrchestration({
   files,
   editableSlotNames = [],
   readonlySlotNames = [],
+  currentFileHashes = null,
+  parentSentHashes = null,
   followup,
   parentRoleFollowups = null,
   synthesize,
@@ -390,6 +405,14 @@ async function executeLocalOrchestration({
   })
   const reusedNativeCount = [...continuations.values()].filter(c => Boolean(c.followup)).length
   const recapCount = [...continuations.values()].filter(c => !c.followup && Boolean(c.recap)).length
+  const deltaBase = (reusedNativeCount > 0 && parentSentHashes)
+    ? buildDeltaReadonlyPayload({
+        fullFiles: files,
+        editableSlotNames,
+        currentFileHashes,
+        parentSentHashes,
+      })
+    : { files, dedupedNames: [], savedBytes: 0, cacheNotice: '' }
 
   if (orchestrationMode === 'pipeline') {
     const reuseNote = reusedNativeCount > 0 ? `（已续接 ${reusedNativeCount}/${subagents.length} 条角色原生会话链）` : (recapCount > 0 ? '（已注入前序轮次摘要）' : '')
@@ -418,12 +441,19 @@ async function executeLocalOrchestration({
         parts.push(scopeNotice)
       }
       parts.push('\nAnswer thoroughly in the user\'s language without omitting key details.')
+      const cleanStagePrompt = parts.join('\n').slice(0, 32000)
+      const useStageDelta = Boolean(cont.followup && deltaBase.dedupedNames.length > 0 && i === 0)
+      const stagePrompt = useStageDelta
+        ? `${cleanStagePrompt}\n${deltaBase.cacheNotice}`.slice(0, 32000)
+        : cleanStagePrompt
 
       const out = await runSingleSubagent({
         bridgeClient,
         spec,
-        fullPrompt: parts.join('\n').slice(0, 32000),
-        files: currentFiles,
+        fullPrompt: stagePrompt,
+        fallbackCleanPrompt: cleanStagePrompt,
+        files: useStageDelta ? deltaBase.files : currentFiles,
+        fallbackFullFiles: currentFiles,
         followup: cont.followup,
         signal,
         jobTimeoutMs,
@@ -467,13 +497,19 @@ async function executeLocalOrchestration({
         promptParts.push(scopeNotice)
       }
       promptParts.push('Provide your complete, evidence-backed analysis directly in the user\'s language.')
-      const prompt = promptParts.join('\n').slice(0, 32000)
+      const cleanPrompt = promptParts.join('\n').slice(0, 32000)
+      const useBranchDelta = Boolean(cont.followup && deltaBase.dedupedNames.length > 0)
+      const prompt = useBranchDelta
+        ? `${cleanPrompt}\n${deltaBase.cacheNotice}`.slice(0, 32000)
+        : cleanPrompt
 
       return runSingleSubagent({
         bridgeClient,
         spec,
         fullPrompt: prompt,
-        files,
+        fallbackCleanPrompt: cleanPrompt,
+        files: useBranchDelta ? deltaBase.files : files,
+        fallbackFullFiles: files,
         // Each role natively continues its own dedicated upstream threadId when available!
         followup: cont.followup,
         signal,
@@ -663,6 +699,8 @@ async function executeLocalOrchestration({
     role_followups_used: Object.keys(roleFollowupsUsed).length ? roleFollowupsUsed : undefined,
     reused_role_chains: reusedNativeCount,
     recap_injected_branches: recapCount,
+    delta_deduped_files: deltaBase.dedupedNames.length ? deltaBase.dedupedNames : undefined,
+    delta_saved_bytes: deltaBase.savedBytes || 0,
     model_downgrade: modelDowngrade,
     agents,
     model: modelDowngrade?.downgraded ? modelDowngrade.to_model : model,

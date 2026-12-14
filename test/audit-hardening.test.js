@@ -697,3 +697,150 @@ test('Quota Optimization: auto effort scaling, single-call cloud role packing (5
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('Caching: multi-turn delta readonly deduplication, full-file fallback on expired thread, static-first slot order, and persistent media cache', async () => {
+  const { packWorkspaceContext } = require('../src/context-packer')
+  const { memoryMediaCache } = require('../src/media-probe')
+  const { execFileSync } = require('node:child_process')
+
+  let rejectFollowup = false
+  const receivedCalls = []
+
+  const mockBridge = http.createServer((req, res) => {
+    if (req.url === '/index.html') {
+      res.writeHead(200)
+      return res.end('<script>const UI_TOKEN = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"</script>')
+    }
+    if (req.url === '/api/ui/delegate') {
+      let raw = ''
+      req.on('data', c => { raw += c })
+      req.on('end', () => {
+        const body = JSON.parse(raw)
+        if (rejectFollowup && body.followup) {
+          res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
+          res.write(JSON.stringify({ type: 'error', message: '上次任务不可用，请新建任务' }) + '\n')
+          return res.end()
+        }
+        receivedCalls.push({
+          followup: body.followup || null,
+          files: (body.files || []).map(f => ({ name: f.name, bytes: Buffer.byteLength(f.content) })),
+          prompt: body.prompt,
+        })
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
+        res.write(JSON.stringify({
+          type: 'result',
+          summary: `Turn #${receivedCalls.length} ok`,
+          changes: [],
+          followup: `dot_cache_${receivedCalls.length}`,
+          agents: [],
+          model: body.model,
+          requestedEffort: body.effort,
+        }) + '\n')
+        res.end()
+      })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise(r => mockBridge.listen(0, '127.0.0.1', r))
+  const bridgePort = mockBridge.address().port
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'dot-stack-cache-ws-'))
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dot-stack-cache-data-'))
+
+  // 80 KB static readonly timeline + 1 KB editable config
+  fs.writeFileSync(path.join(ws, 'film.html'), '<section>' + 'timeline_frame '.repeat(5500) + '</section>\n')
+  fs.writeFileSync(path.join(ws, 'config.js'), 'module.exports = { fps: 24 }\n')
+
+  const stack = createDotStack({
+    skipDotEnv: true,
+    mcpPort: 0,
+    uiEnabled: false,
+    bridgePort,
+    dataDir,
+  })
+  const { mcpPort } = await stack.start()
+
+  const callTool = async (name, args) => {
+    const r = await rawHttp({
+      port: mcpPort,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })
+    const parsed = JSON.parse(r.body)
+    return { isError: Boolean(parsed.result.isError), data: JSON.parse(parsed.result.content[0].text) }
+  }
+
+  try {
+    // 1) Turn 1: Static-first slot order (readonly film.html -> editable config.js -> volatile build.log)
+    const s1 = await callTool('dot_delegate_async', {
+      prompt: '第一轮检查时间线与配置',
+      session: 'cache-thread',
+      workspace_root: ws,
+      editable_paths: ['config.js'],
+      readonly_paths: ['film.html'],
+      command_outputs: [{ name: 'build.log', content: 'warn: frame 12\n' }],
+    })
+    const d1 = await callTool('dot_job', { job_id: s1.data.job_id, wait_seconds: 5 })
+    assert.equal(d1.data.status, 'done')
+    assert.deepEqual(receivedCalls[0].files.map(f => f.name), ['film.html', 'config.js', 'build.log'])
+
+    // 2) Turn 2 (same session, film.html unchanged on disk): 80 KB film.html is deduplicated, editable config.js still sent!
+    const s2 = await callTool('dot_delegate_async', {
+      prompt: '第二轮追问高潮段节奏',
+      session: 'cache-thread',
+      workspace_root: ws,
+      editable_paths: ['config.js'],
+      readonly_paths: ['film.html'],
+    })
+    const d2 = await callTool('dot_job', { job_id: s2.data.job_id, wait_seconds: 5 })
+    assert.equal(d2.data.status, 'done')
+    assert.deepEqual(receivedCalls[1].files.map(f => f.name), ['config.js'])
+    assert.match(receivedCalls[1].prompt, /\[Thread Context Cache Hit\][\s\S]*film\.html/)
+    assert.ok(d2.data.packing_report.delta_saved_kb >= 75)
+
+    // 3) Turn 3 (account switch / expired followup): fallback automatically restores full 80 KB film.html!
+    rejectFollowup = true
+    const s3 = await callTool('dot_delegate_async', {
+      prompt: '第三轮换号后继续追问',
+      session: 'cache-thread',
+      workspace_root: ws,
+      editable_paths: ['config.js'],
+      readonly_paths: ['film.html'],
+    })
+    const d3 = await callTool('dot_job', { job_id: s3.data.job_id, wait_seconds: 5 })
+    assert.equal(d3.data.status, 'done')
+    assert.deepEqual(receivedCalls[2].files.map(f => f.name), ['film.html', 'config.js'])
+    assert.ok(!receivedCalls[2].prompt.includes('[Thread Context Cache Hit]'))
+
+    // 4) Persistent disk media-cache.json avoids re-running ffmpeg when video is unchanged
+    let hasFfmpeg = true
+    try { execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' }) } catch { hasFfmpeg = false }
+    if (hasFfmpeg) {
+      const mp4 = path.join(ws, 'clip.mp4')
+      execFileSync('ffmpeg', [
+        '-y', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'color=c=black:s=160x90:d=1.0:r=12',
+        '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono',
+        '-t', '1.0', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', mp4,
+      ], { timeout: 15000 })
+      const cacheFile = path.join(dataDir, 'media-cache.json')
+      const pFirst = await packWorkspaceContext({ workspaceRoot: ws, mediaPaths: ['clip.mp4'], mediaCacheFile: cacheFile })
+      assert.equal(pFirst.packingReport.media_cache_hits, 0)
+
+      // Clear in-memory cache to prove persistent disk media-cache.json hit (< 20ms, zero ffmpeg spawn)
+      memoryMediaCache.clear()
+      const t0 = Date.now()
+      const pSecond = await packWorkspaceContext({ workspaceRoot: ws, mediaPaths: ['clip.mp4'], mediaCacheFile: cacheFile })
+      const elapsedMs = Date.now() - t0
+      assert.equal(pSecond.packingReport.media_cache_hits, 1)
+      assert.ok(elapsedMs < 50, `Expected instant disk cache hit (<50ms), took ${elapsedMs}ms`)
+    }
+  } finally {
+    await stack.stop()
+    await new Promise(r => mockBridge.close(r))
+    fs.rmSync(ws, { recursive: true, force: true })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})

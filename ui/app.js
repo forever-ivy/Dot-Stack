@@ -475,7 +475,12 @@ function renderInspector() {
       ? `${totalFiles} 文件(合并) · ${pr.total_kb} KB`
       : `${pr.sent_slots} 文件 · ${pr.total_kb} KB`
     parts.push(`<span>${escapeHtml(packLabel)}</span>`)
-    if (pr.media_probed && pr.media_probed.length > 0) parts.push('<span>含音画指标</span>')
+    if (pr.delta_saved_kb > 0) {
+      parts.push(`<span>省重传 ${pr.delta_saved_kb} KB</span>`)
+    }
+    if (pr.media_probed && pr.media_probed.length > 0) {
+      parts.push(pr.media_cache_hits > 0 ? '<span>音画秒读(缓存)</span>' : '<span>含音画指标</span>')
+    }
   }
   if (job.applied) parts.push('<span>已落盘</span>')
   if (job.model_downgrade?.downgraded) {
