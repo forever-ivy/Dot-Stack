@@ -1,6 +1,6 @@
 'use strict'
 
-const { VALID_EFFORTS, VALID_MODES, clampEffortToCap } = require('./config')
+const { VALID_EFFORTS, VALID_MODES, clampEffortToCap, effectiveTimeoutsForEffort } = require('./config')
 const { buildDiffsForChanges } = require('./diff')
 
 const VALID_STRATEGIES = ['auto', 'cloud', 'parallel', 'pipeline']
@@ -177,13 +177,14 @@ async function runSingleSubagent({
   if (followup) payload.followup = followup
 
   const invoke = fn => (runWithStreamSlot ? runWithStreamSlot(fn, signal) : fn())
+  const effTimeouts = effectiveTimeoutsForEffort(spec.effort, { jobTimeoutMs, idleTimeoutMs })
 
   let raw
   try {
     raw = await invoke(() => bridgeClient.delegateStream(payload, {
       signal,
-      jobTimeoutMs,
-      idleTimeoutMs,
+      jobTimeoutMs: effTimeouts.jobTimeoutMs,
+      idleTimeoutMs: effTimeouts.idleTimeoutMs,
       onEvent: ev => {
         if (ev.type === 'progress' && ev.text) {
           onProgress?.(`[${spec.role}] ${ev.text}`)
@@ -201,8 +202,8 @@ async function runSingleSubagent({
       onFollowupRecovered?.(Boolean(recap))
       raw = await invoke(() => bridgeClient.delegateStream(retryPayload, {
         signal,
-        jobTimeoutMs,
-        idleTimeoutMs,
+        jobTimeoutMs: effTimeouts.jobTimeoutMs,
+        idleTimeoutMs: effTimeouts.idleTimeoutMs,
         onEvent: ev => {
           if (ev.type === 'progress' && ev.text) {
             onProgress?.(`[${spec.role}] ${ev.text}`)
@@ -210,6 +211,13 @@ async function runSingleSubagent({
         },
       }))
     } else {
+      const failedAt = new Date().toISOString()
+      onStatus?.({
+        ...baseAgent,
+        status: 'error',
+        completedAt: failedAt,
+        duration_ms: Math.max(0, Date.parse(failedAt) - Date.parse(startedAt)),
+      })
       throw err
     }
   }
@@ -324,7 +332,7 @@ async function executeLocalOrchestration({
     const desc = subagents.map(s => `${s.role}(${s.effort})`).join('、')
     onProgress?.(`本地并行调度：派发 ${subagents.length} 个子代理 [${desc}]`)
 
-    const settled = await Promise.all(subagents.map((spec, idx) => {
+    const settled = await Promise.allSettled(subagents.map((spec, idx) => {
       const promptParts = [
         `You are an independent specialist subagent. Role: ${spec.role}.`,
         `Overall user request: ${overallPrompt}`,
@@ -353,12 +361,57 @@ async function executeLocalOrchestration({
         onProgress,
       })
     }))
-    for (const out of settled) {
-      const filtered = filterEditableChanges(out.changes, editableSlotNames, readonlySlotNames)
-      out.changes = filtered.kept
-      out.ignoredReadonly = filtered.ignoredReadonly
+
+    if (signal?.aborted) {
+      const err = new Error('Job cancelled')
+      err.code = 'ABORT_ERR'
+      throw err
     }
-    results.push(...settled)
+
+    const succeededCount = settled.filter(s => s.status === 'fulfilled').length
+    if (succeededCount === 0) {
+      const firstErr = settled.find(s => s.status === 'rejected')?.reason
+      throw (firstErr || new Error('All subagents failed'))
+    }
+
+    for (let i = 0; i < settled.length; i++) {
+      const s = settled[i]
+      const spec = subagents[i]
+      if (s.status === 'fulfilled') {
+        const out = s.value
+        const filtered = filterEditableChanges(out.changes, editableSlotNames, readonlySlotNames)
+        out.changes = filtered.kept
+        out.ignoredReadonly = filtered.ignoredReadonly
+        results.push(out)
+      } else {
+        const errMsg = s.reason?.message || String(s.reason || 'Subagent failed')
+        const id = `local_${spec.index + 1}_${spec.slug}`
+        results.push({
+          agent: {
+            id,
+            path: spec.path,
+            role: spec.role,
+            status: 'error',
+            model: spec.model,
+            effort: spec.effort,
+            duration_ms: null,
+          },
+          reply: {
+            role: spec.role,
+            content: `> ⚠️ 该子代理执行失败：${errMsg}`,
+            agent_id: id,
+            path: spec.path,
+            status: 'error',
+            model: spec.model,
+            effort: spec.effort,
+            duration_ms: null,
+          },
+          changes: [],
+          ignoredReadonly: [],
+          followup: null,
+        })
+      }
+    }
   }
 
   // Merge file changes (last writer wins per filename)

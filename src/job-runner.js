@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { EventEmitter } = require('node:events')
 const { randomUUID } = require('node:crypto')
-const { VALID_EFFORTS, VALID_MODES, VALID_STRATEGIES, clampEffortToCap } = require('./config')
+const { VALID_EFFORTS, VALID_MODES, VALID_STRATEGIES, clampEffortToCap, effectiveTimeoutsForEffort } = require('./config')
 const { buildDiffsForChanges } = require('./diff')
 const { decoratePromptForSubagentReplies, parseSubagentReplies } = require('./subagent-parser')
 const {
@@ -521,10 +521,15 @@ class JobRunner extends EventEmitter {
     }
     if (norm.followup) bridgePayload.followup = norm.followup
 
-    const streamOpts = {
-      signal: controller.signal,
+    const branchBTimeouts = effectiveTimeoutsForEffort(norm.appliedEffort, {
       jobTimeoutMs: norm.settings.job_timeout_ms,
       idleTimeoutMs: norm.settings.idle_timeout_ms,
+    })
+
+    const streamOpts = {
+      signal: controller.signal,
+      jobTimeoutMs: branchBTimeouts.jobTimeoutMs,
+      idleTimeoutMs: branchBTimeouts.idleTimeoutMs,
       onEvent: ev => {
         const job = this.jobStore.get(jobId)
         if (!job || job.status !== 'running') return

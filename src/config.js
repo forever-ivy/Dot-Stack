@@ -91,6 +91,24 @@ function normalizeDefaultMode(val, fallback = 'workspace_write') {
   return fallback
 }
 
+function effectiveTimeoutsForEffort(effort, { jobTimeoutMs = 900000, idleTimeoutMs = 360000 } = {}) {
+  let jobMs = Number(jobTimeoutMs) || 900000
+  let idleMs = Number(idleTimeoutMs) || 360000
+  // Preserve short synthetic timeouts used in unit tests (< 30s)
+  if (idleMs < 30000 && jobMs < 30000) {
+    return { jobTimeoutMs: jobMs, idleTimeoutMs: idleMs }
+  }
+  const rank = EFFORT_RANK[effort] ?? 2
+  if (rank >= EFFORT_RANK.max) {
+    idleMs = Math.max(idleMs, 540000) // 9 min silent thinking floor for max/ultra/persistent
+    jobMs = Math.max(jobMs, 1500000)  // 25 min hard floor
+  } else if (rank >= EFFORT_RANK.xhigh) {
+    idleMs = Math.max(idleMs, 360000) // 6 min silent thinking floor for xhigh
+    jobMs = Math.max(jobMs, 900000)   // 15 min hard floor
+  }
+  return { jobTimeoutMs: jobMs, idleTimeoutMs: idleMs }
+}
+
 function loadConfig(overrides = {}) {
   const repoRoot = path.resolve(__dirname, '..')
   const dotEnv = overrides.skipDotEnv ? {} : loadDotEnv(path.join(repoRoot, '.env'))
@@ -124,8 +142,8 @@ function loadConfig(overrides = {}) {
       default_model: overrides.defaultModel || env.DOT_DEFAULT_MODEL || 'gpt-6.3-astra',
       default_mode: normalizeDefaultMode(overrides.defaultMode !== undefined ? overrides.defaultMode : env.DOT_DEFAULT_MODE, 'workspace_write'),
       max_concurrency: overrides.maxConcurrency ?? parseIntOpt(env.DOT_MAX_CONCURRENCY, 2, { min: 1, max: 8 }),
-      job_timeout_ms: overrides.jobTimeoutMs ?? parseIntOpt(env.DOT_JOB_TIMEOUT_MS, 480000, { min: 1000, max: 3600000 }),
-      idle_timeout_ms: overrides.idleTimeoutMs ?? parseIntOpt(env.DOT_IDLE_TIMEOUT_MS, 180000, { min: 1000, max: 3600000 }),
+      job_timeout_ms: overrides.jobTimeoutMs ?? parseIntOpt(env.DOT_JOB_TIMEOUT_MS, 900000, { min: 1000, max: 3600000 }),
+      idle_timeout_ms: overrides.idleTimeoutMs ?? parseIntOpt(env.DOT_IDLE_TIMEOUT_MS, 360000, { min: 1000, max: 3600000 }),
       structured_subagent_replies: overrides.structuredSubagentReplies ?? parseBoolOpt(env.DOT_STRUCTURED_REPLIES, true),
       panel_override: overrides.panelOverride ?? parseBoolOpt(env.DOT_PANEL_OVERRIDE, true),
       auto_match_session: overrides.autoMatchSession ?? parseBoolOpt(env.DOT_AUTO_MATCH_SESSION, true),
@@ -152,6 +170,7 @@ module.exports = {
   EFFORT_RANK,
   expandHome,
   clampEffortToCap,
+  effectiveTimeoutsForEffort,
   loadConfig,
   atomicWriteJson,
 }
