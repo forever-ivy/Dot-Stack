@@ -134,17 +134,23 @@ function populateGuideSnippets() {
 function renderHeader() {
   if (!state.sys) return
   const ok = Boolean(state.sys.bridge?.ok)
-  $('bridgeDot').className = ok ? 'dot ok' : 'dot offline'
+  const dotCls = ok ? 'dot ok' : 'dot offline'
+  $('bridgeDot').className = dotCls
+  $('paneBridgeDot').className = dotCls
   $('bridgeBadge').textContent = ok ? '在线' : 'Bridge 离线'
 
   const running = state.jobs.filter(j => j.status === 'running').length
   const maxC = state.settings?.max_concurrency ?? 2
-  $('concurrencyBadge').textContent = `${running}/${maxC}`
+  const concText = `${running}/${maxC}`
+  $('concurrencyBadge').textContent = concText
+  $('paneConc').textContent = concText
 
   const cred = state.sys.credentials
   const tips = [`Bridge :${state.sys.bridge_port}`, `MCP :${state.sys.mcp_port}`]
   if (cred?.available) tips.push(cred.expired ? 'Token 已过期' : `Token 剩 ${cred.days_left} 天`)
-  $('sidebarHealth').title = tips.join(' · ')
+  const tipStr = tips.join(' · ')
+  $('sidebarHealth').title = tipStr
+  $('paneBridgeDot').title = (ok ? '在线 · ' : '离线 · ') + tipStr
 }
 
 function renderControls() {
@@ -419,6 +425,8 @@ async function loadJobs() {
 async function selectJob(id) {
   state.selectedJobId = id
   state.showRawSummary = false
+  $('sidebar').classList.remove('open')
+  $('drawerBackdrop').hidden = true
   try {
     const res = await api(`/api/jobs/${encodeURIComponent(id)}`)
     state.selectedJob = res.job
@@ -500,11 +508,26 @@ function connectSse() {
 }
 
 function bindEvents() {
-  $('toggleSettingsBtn').addEventListener('click', () => {
+  const openDrawer = () => {
+    $('sidebar').classList.add('open')
+    $('drawerBackdrop').hidden = false
+  }
+  const closeDrawer = () => {
+    $('sidebar').classList.remove('open')
+    $('drawerBackdrop').hidden = true
+  }
+  $('openDrawerBtn').addEventListener('click', openDrawer)
+  $('closeDrawerBtn').addEventListener('click', closeDrawer)
+  $('drawerBackdrop').addEventListener('click', closeDrawer)
+
+  const toggleSettings = () => {
     const p = $('settingsBar')
     p.hidden = !p.hidden
     $('toggleSettingsBtn').classList.toggle('active', !p.hidden)
-  })
+    $('paneSettingsBtn').classList.toggle('active', !p.hidden)
+  }
+  $('toggleSettingsBtn').addEventListener('click', toggleSettings)
+  $('paneSettingsBtn').addEventListener('click', toggleSettings)
 
   $('defaultEffortSelect').addEventListener('change', e => patchSettings({ default_effort: e.target.value }))
   $('defaultCountSelect').addEventListener('change', e => patchSettings({ default_count: Number(e.target.value) }))
@@ -528,9 +551,10 @@ function bindEvents() {
   })
 
   // Guide Modal
-  const openGuide = () => { populateGuideSnippets(); $('guideModal').hidden = false }
+  const openGuide = () => { closeDrawer(); populateGuideSnippets(); $('guideModal').hidden = false }
   const closeGuide = () => { $('guideModal').hidden = true }
   $('openGuideBtn').addEventListener('click', openGuide)
+  $('paneGuideBtn').addEventListener('click', openGuide)
   $('waitingGuideBtn').addEventListener('click', openGuide)
   $('closeGuideBtn').addEventListener('click', closeGuide)
   $('guideModal').addEventListener('click', e => { if (e.target === $('guideModal')) closeGuide() })
@@ -552,15 +576,16 @@ function bindEvents() {
   }
 
   // Debug Modal
-  const openDebug = () => { $('debugModal').hidden = false; $('taskPrompt').focus() }
+  const openDebug = () => { closeDrawer(); $('debugModal').hidden = false; $('taskPrompt').focus() }
   const closeDebug = () => { $('debugModal').hidden = true }
   $('openDebugBtn').addEventListener('click', openDebug)
+  $('paneDebugBtn').addEventListener('click', openDebug)
   $('waitingDebugBtn').addEventListener('click', openDebug)
   $('closeDebugBtn').addEventListener('click', closeDebug)
   $('debugModal').addEventListener('click', e => { if (e.target === $('debugModal')) closeDebug() })
 
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { closeGuide(); closeDebug() }
+    if (e.key === 'Escape') { closeGuide(); closeDebug(); closeDrawer() }
   })
 
   const form = $('submitForm')

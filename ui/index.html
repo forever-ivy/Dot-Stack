@@ -7,9 +7,11 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+
   <div class="app-shell">
-    <!-- Left Rail (Notion / ChatGPT Sidebar) -->
-    <aside class="sidebar">
+    <!-- Left Rail (Fixed on Wide Desktop, Slide-over Drawer on Side Pane) -->
+    <aside class="sidebar" id="sidebar">
       <div class="sidebar-top">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">
@@ -19,6 +21,7 @@
             </svg>
           </span>
           <span class="brand-name">Dot-Stack</span>
+          <button class="close-btn drawer-close" id="closeDrawerBtn" type="button" aria-label="收起侧栏">✕</button>
         </div>
 
         <button class="sidebar-action" id="openGuideBtn" type="button">
@@ -28,7 +31,7 @@
       </div>
 
       <div class="sidebar-heading">
-        <span>任务</span>
+        <span>历史任务</span>
         <select id="statusFilter" class="inline-select" aria-label="状态筛选">
           <option value="all">全部</option>
           <option value="running">进行中</option>
@@ -50,28 +53,39 @@
 
     <!-- Main Surface -->
     <div class="main-col">
-      <!-- Clean Top Control Bar -->
+      <!-- Compact Side-Pane Header (Shown on <= 900px) -->
+      <div class="pane-header">
+        <div class="pane-brand">
+          <button class="menu-btn" id="openDrawerBtn" type="button" aria-label="历史任务">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+          </button>
+          <span class="pane-title">Dot-Stack</span>
+          <span class="dot" id="paneBridgeDot" title=""></span>
+          <span class="pane-conc" id="paneConc">0/2</span>
+        </div>
+        <div class="pane-actions">
+          <button class="ghost-btn" id="paneGuideBtn" type="button">接入</button>
+          <button class="ghost-btn" id="paneSettingsBtn" type="button">设置</button>
+          <button class="ghost-btn" id="paneDebugBtn" type="button">调试</button>
+        </div>
+      </div>
+
+      <!-- Clean Parameter Control Bar -->
       <header class="topbar">
         <div class="controls-row">
-          <div class="select-wrap" title="全局 Effort">
-            <select id="defaultEffortSelect" class="pill-select" aria-label="Effort"></select>
-          </div>
+          <select id="defaultEffortSelect" class="pill-select" aria-label="Effort" title="全局 Effort"></select>
 
-          <div class="select-wrap" title="并行子代理数量">
-            <select id="defaultCountSelect" class="pill-select" aria-label="子代理数">
-              <option value="1">1 个子代理</option>
-              <option value="2">2 个子代理</option>
-              <option value="3">3 个子代理</option>
-              <option value="4">4 个子代理</option>
-            </select>
-          </div>
+          <select id="defaultCountSelect" class="pill-select" aria-label="子代理数" title="并行子代理数">
+            <option value="1">1 代理</option>
+            <option value="2">2 代理</option>
+            <option value="3">3 代理</option>
+            <option value="4">4 代理</option>
+          </select>
 
-          <div class="select-wrap" title="文件模式">
-            <select id="defaultModeSelect" class="pill-select" aria-label="模式">
-              <option value="readonly">只读</option>
-              <option value="workspace_write">输出 Diff</option>
-            </select>
-          </div>
+          <select id="defaultModeSelect" class="pill-select" aria-label="模式" title="文件模式">
+            <option value="readonly">只读</option>
+            <option value="workspace_write">Diff</option>
+          </select>
 
           <button class="toggle-pill" id="panelOverrideBtn" type="button" aria-pressed="true" title="开启后忽略宿主传入参数，强制使用本面板设置">
             <span class="toggle-dot"></span>
@@ -79,7 +93,7 @@
           </button>
         </div>
 
-        <div class="topbar-actions">
+        <div class="topbar-actions desktop-only">
           <button class="ghost-btn" id="toggleSettingsBtn" type="button">设置</button>
           <button class="ghost-btn" id="openDebugBtn" type="button">调试</button>
         </div>
@@ -127,7 +141,6 @@
 
       <!-- Scrollable Editorial Canvas -->
       <main class="canvas">
-        <!-- Empty State -->
         <section class="empty-canvas" id="waitingView">
           <h2>等待任务</h2>
           <p>在 ChatGPT 或 Antigravity 中提问，此处自动实时展示各子代理回复。</p>
@@ -137,7 +150,6 @@
           </div>
         </section>
 
-        <!-- Task View -->
         <article class="doc-wrap" id="inspectorView" hidden>
           <header class="doc-header">
             <h1 class="doc-title" id="detailPrompt"></h1>
@@ -145,7 +157,7 @@
               <div class="doc-meta" id="detailMetaLine"></div>
               <div class="doc-actions">
                 <button class="danger-btn" id="cancelJobBtn" type="button" hidden>取消</button>
-                <button class="secondary-btn" id="copyFollowupBtn" type="button" hidden>复制续接 ID</button>
+                <button class="secondary-btn" id="copyFollowupBtn" type="button" hidden>复制续接</button>
               </div>
             </div>
           </header>
@@ -185,7 +197,7 @@
           <section class="doc-section" id="diffsCard" hidden>
             <div class="section-bar">
               <div class="section-label">代码改动</div>
-              <button class="text-btn" id="copyApplyCmdBtn" type="button">复制 apply 命令</button>
+              <button class="text-btn" id="copyApplyCmdBtn" type="button">复制 apply</button>
             </div>
             <div id="diffsContainer"></div>
           </section>
@@ -253,7 +265,7 @@
               </select>
               <select id="taskMode" class="pill-select">
                 <option value="readonly">只读</option>
-                <option value="workspace_write">输出 Diff</option>
+                <option value="workspace_write">Diff</option>
               </select>
               <select id="taskModel" class="pill-select"></select>
             </div>
