@@ -189,16 +189,41 @@ function findMatchingConversation({ prompt, files = [], sourcePaths = [], worksp
   return null
 }
 
+function jobOwnsFollowup(job, followupId) {
+  if (!job || !followupId) return false
+  if (job.result?.followup === followupId) return true
+  const roleMap = job.result?.role_followups
+  if (roleMap && typeof roleMap === 'object') {
+    return Object.values(roleMap).includes(followupId)
+  }
+  return false
+}
+
+function findJobByFollowup(followupId, jobs = []) {
+  if (!followupId) return null
+  return jobs.find(j => j && j.status === 'done' && jobOwnsFollowup(j, followupId)) || null
+}
+
 function advanceStaleFollowup(requestedFollowup, jobs = []) {
   if (!requestedFollowup || !String(requestedFollowup).startsWith('dot_')) {
     return { followup: requestedFollowup, advancedFrom: null }
   }
-  // Walk forward if a completed job already consumed requestedFollowup and produced a newer followup
+  // Walk forward if a completed job already consumed requestedFollowup (or its parent job's role_followups) and produced a newer followup
   let current = requestedFollowup
   const visited = new Set([current])
   for (let hop = 0; hop < 10; hop++) {
+    const ownerJob = findJobByFollowup(current, jobs)
+    const canonicalCurrent = ownerJob?.result?.followup || current
     const child = jobs
-      .filter(j => j && j.status === 'done' && j.args?.followup === current && j.result?.followup)
+      .filter(j => {
+        if (!j || j.status !== 'done' || !j.result?.followup) return false
+        if (j.args?.followup === current || j.args?.followup === canonicalCurrent) return true
+        const consumedRoles = j.args?.roleFollowupsUsed
+        if (consumedRoles && typeof consumedRoles === 'object') {
+          return Object.values(consumedRoles).includes(current)
+        }
+        return false
+      })
       .sort((a, b) => (Date.parse(b.finishedAt || b.createdAt || '') || 0) - (Date.parse(a.finishedAt || a.createdAt || '') || 0))[0]
     if (!child || visited.has(child.result.followup)) break
     current = child.result.followup
@@ -210,19 +235,38 @@ function advanceStaleFollowup(requestedFollowup, jobs = []) {
   }
 }
 
-function buildLocalHistoryRecap(followupId, jobs = []) {
+function buildLocalHistoryRecap(followupId, jobs = [], { roleSlug = null } = {}) {
   if (!followupId) return ''
   // Collect up to 3 turns along the chain ending at followupId
   const turns = []
   let target = followupId
-  const seen = new Set()
-  for (let i = 0; i < 3 && target && !seen.has(target); i++) {
-    seen.add(target)
-    const job = jobs.find(j => j && (j.result?.followup === target || j.args?.followup === target) && j.status === 'done')
-    if (!job) break
+  const seenJobs = new Set()
+  for (let i = 0; i < 3 && target; i++) {
+    const job = findJobByFollowup(target, jobs) ||
+      jobs.find(j => j && j.status === 'done' && j.args?.followup === target)
+    if (!job || seenJobs.has(job.id)) break
+    seenJobs.add(job.id)
+
+    let roleSpecific = ''
+    if (roleSlug && Array.isArray(job.result?.subagent_replies)) {
+      const matchedReply = job.result.subagent_replies.find(r => {
+        const slug = String(r?.path || '').replace(/^\/root\//, '') || String(r?.role || '')
+        return slug === roleSlug || r?.role === roleSlug
+      })
+      if (matchedReply?.content) {
+        roleSpecific = String(matchedReply.content).slice(0, 2800)
+      }
+    }
+
+    const consolidated = String(job.result?.consolidated_summary || job.result?.summary || '').slice(
+      0,
+      roleSpecific ? 2200 : 4000,
+    )
+
     turns.unshift({
       task: String(job.prompt || job.promptHead || '').slice(0, 1200),
-      summary: String(job.result?.consolidated_summary || job.result?.summary || '').slice(0, 1800),
+      roleSpecific,
+      summary: consolidated,
     })
     target = job.args?.followup || null
   }
@@ -231,7 +275,12 @@ function buildLocalHistoryRecap(followupId, jobs = []) {
   const lines = ['[Continued Context from Previous Dot Turn]']
   turns.forEach((t, idx) => {
     lines.push(`Turn ${idx + 1} Request: ${t.task}`)
-    lines.push(`Turn ${idx + 1} Summary: ${t.summary}`)
+    if (t.roleSpecific) {
+      lines.push(`Turn ${idx + 1} Your Prior Role Findings (${roleSlug}): ${t.roleSpecific}`)
+    }
+    if (t.summary && t.summary !== t.roleSpecific) {
+      lines.push(`Turn ${idx + 1} Consolidated Summary: ${t.summary}`)
+    }
   })
   lines.push('[Current Request]')
   return lines.join('\n') + '\n'
@@ -241,6 +290,7 @@ module.exports = {
   inferSubagentCount,
   inferTaskMode,
   findMatchingConversation,
+  findJobByFollowup,
   advanceStaleFollowup,
   buildLocalHistoryRecap,
 }

@@ -193,13 +193,13 @@ async function runSingleSubagent({
     }))
   } catch (err) {
     if (payload.followup && /上次任务不可用/.test(err?.message || '')) {
-      const recap = getHistoryRecap ? getHistoryRecap(payload.followup) : ''
+      const recap = getHistoryRecap ? getHistoryRecap(payload.followup, spec.slug) : ''
       const recoveredPrompt = recap
         ? `${recap}${payload.prompt}`.slice(0, 32000)
         : payload.prompt
       const retryPayload = { ...payload, prompt: recoveredPrompt }
       delete retryPayload.followup
-      onFollowupRecovered?.(Boolean(recap))
+      onFollowupRecovered?.(Boolean(recap), spec.slug)
       raw = await invoke(() => bridgeClient.delegateStream(retryPayload, {
         signal,
         jobTimeoutMs: effTimeouts.jobTimeoutMs,
@@ -250,6 +250,39 @@ async function runSingleSubagent({
   }
 }
 
+function allocateSubagentContinuations({ subagents = [], followup = null, parentRoleFollowups = null, getHistoryRecap = null }) {
+  const usedTokens = new Set()
+  const plan = new Map() // index -> { followup: string|undefined, recap: string }
+  const roleMap = parentRoleFollowups && typeof parentRoleFollowups === 'object' ? parentRoleFollowups : null
+
+  // Pass 1: exact per-role native thread match (e.g. tech_fact_qc -> prior tech_fact_qc dot_<uuid>)
+  for (const spec of subagents) {
+    if (roleMap) {
+      const tok = roleMap[spec.slug] || roleMap[spec.role]
+      if (tok && typeof tok === 'string' && tok.startsWith('dot_') && !usedTokens.has(tok)) {
+        usedTokens.add(tok)
+        plan.set(spec.index, { followup: tok, recap: '', mode: 'role_chain' })
+      }
+    }
+  }
+
+  // Pass 2: if no role matched at all and a single parent followup exists, attach native chain to subagent 0
+  if (plan.size === 0 && followup && typeof followup === 'string' && followup.startsWith('dot_') && subagents.length > 0) {
+    usedTokens.add(followup)
+    plan.set(subagents[0].index, { followup, recap: '', mode: 'primary_chain' })
+  }
+
+  // Pass 3: every remaining subagent without a native chain gets a local multi-turn history recap so NO branch starts cold!
+  const recapAnchor = followup || (roleMap ? Object.values(roleMap).find(Boolean) : null)
+  for (const spec of subagents) {
+    if (plan.has(spec.index)) continue
+    const recap = (recapAnchor && getHistoryRecap) ? (getHistoryRecap(recapAnchor, spec.slug) || '') : ''
+    plan.set(spec.index, { followup: undefined, recap, mode: recap ? 'local_recap' : 'fresh' })
+  }
+
+  return plan
+}
+
 async function executeLocalOrchestration({
   bridgeClient,
   orchestrationMode, // 'parallel' | 'pipeline'
@@ -259,6 +292,7 @@ async function executeLocalOrchestration({
   editableSlotNames = [],
   readonlySlotNames = [],
   followup,
+  parentRoleFollowups = null,
   synthesize,
   synthesisEffort,
   model,
@@ -274,20 +308,32 @@ async function executeLocalOrchestration({
   const results = []
   let currentFiles = Array.isArray(files) ? files.map(f => ({ ...f })) : []
   const scopeNotice = buildWriteScopeNotice(editableSlotNames, readonlySlotNames)
+  const continuations = allocateSubagentContinuations({
+    subagents,
+    followup,
+    parentRoleFollowups,
+    getHistoryRecap,
+  })
+  const reusedNativeCount = [...continuations.values()].filter(c => Boolean(c.followup)).length
+  const recapCount = [...continuations.values()].filter(c => !c.followup && Boolean(c.recap)).length
 
   if (orchestrationMode === 'pipeline') {
-    onProgress?.(`本地流水线调度：共 ${subagents.length} 个阶段顺序执行`)
+    const reuseNote = reusedNativeCount > 0 ? `（已续接 ${reusedNativeCount}/${subagents.length} 条角色原生会话链）` : (recapCount > 0 ? '（已注入前序轮次摘要）' : '')
+    onProgress?.(`本地流水线调度：共 ${subagents.length} 个阶段顺序执行${reuseNote}`)
     const priorOutputs = []
     for (let i = 0; i < subagents.length; i++) {
       signal?.throwIfAborted()
       const spec = subagents[i]
-      onProgress?.(`阶段 ${i + 1}/${subagents.length}：${spec.role}（effort: ${spec.effort}）`)
+      const cont = continuations.get(spec.index) || {}
+      onProgress?.(`阶段 ${i + 1}/${subagents.length}：${spec.role}（effort: ${spec.effort}${cont.followup ? ' · 续接原链' : ''}）`)
 
-      const parts = [
+      const parts = []
+      if (cont.recap) parts.push(cont.recap.trimEnd())
+      parts.push(
         `You are stage ${i + 1} of ${subagents.length} in a local orchestrated pipeline. Role: ${spec.role}.`,
         `Overall user goal: ${overallPrompt}`,
         `Your specific stage task: ${spec.prompt}`,
-      ]
+      )
       if (priorOutputs.length > 0) {
         parts.push('\n[Previous Stage Outputs]')
         for (const p of priorOutputs) {
@@ -304,7 +350,7 @@ async function executeLocalOrchestration({
         spec,
         fullPrompt: parts.join('\n').slice(0, 32000),
         files: currentFiles,
-        followup: i === 0 ? followup : undefined,
+        followup: cont.followup,
         signal,
         jobTimeoutMs,
         idleTimeoutMs,
@@ -330,14 +376,18 @@ async function executeLocalOrchestration({
   } else {
     // parallel fan-out (throttled via runWithStreamSlot semaphore)
     const desc = subagents.map(s => `${s.role}(${s.effort})`).join('、')
-    onProgress?.(`本地并行调度：派发 ${subagents.length} 个子代理 [${desc}]`)
+    const reuseNote = reusedNativeCount > 0 ? ` · 续接 ${reusedNativeCount}/${subagents.length} 角色原链` : (recapCount > 0 ? ' · 已注入历史摘要' : '')
+    onProgress?.(`本地并行调度：派发 ${subagents.length} 个子代理 [${desc}]${reuseNote}`)
 
-    const settled = await Promise.allSettled(subagents.map((spec, idx) => {
-      const promptParts = [
+    const settled = await Promise.allSettled(subagents.map(spec => {
+      const cont = continuations.get(spec.index) || {}
+      const promptParts = []
+      if (cont.recap) promptParts.push(cont.recap.trimEnd())
+      promptParts.push(
         `You are an independent specialist subagent. Role: ${spec.role}.`,
         `Overall user request: ${overallPrompt}`,
         `Your dedicated task: ${spec.prompt}`,
-      ]
+      )
       if (spec.mode === 'workspace_write' && scopeNotice) {
         promptParts.push(scopeNotice)
       }
@@ -349,8 +399,8 @@ async function executeLocalOrchestration({
         spec,
         fullPrompt: prompt,
         files,
-        // Only attach upstream followup to first branch to avoid bridge single-use chain conflicts
-        followup: idx === 0 ? followup : undefined,
+        // Each role natively continues its own dedicated upstream threadId when available!
+        followup: cont.followup,
         signal,
         jobTimeoutMs,
         idleTimeoutMs,
@@ -430,6 +480,16 @@ async function executeLocalOrchestration({
 
   const agents = results.map(r => r.agent)
   const subagentReplies = results.map(r => r.reply)
+  const roleFollowups = {}
+  for (let i = 0; i < subagents.length; i++) {
+    const fu = results[i]?.followup
+    if (fu) roleFollowups[subagents[i].slug] = fu
+  }
+  const roleFollowupsUsed = {}
+  for (const spec of subagents) {
+    const c = continuations.get(spec.index)
+    if (c?.followup) roleFollowupsUsed[spec.slug] = c.followup
+  }
   let latestFollowup = results.map(r => r.followup).filter(Boolean).pop() || null
 
   // Optional low-effort synthesis pass to consolidate parallel branches
@@ -445,18 +505,37 @@ async function executeLocalOrchestration({
       'Highlight consensus, key disagreements, and clear next actions.',
     ].join('\n').slice(0, 32000)
 
+    const synthFollowup = (parentRoleFollowups?.__synthesis__ && !Object.values(roleFollowupsUsed).includes(parentRoleFollowups.__synthesis__))
+      ? parentRoleFollowups.__synthesis__
+      : undefined
+
     try {
       const invokeSynth = fn => (runWithStreamSlot ? runWithStreamSlot(fn, signal) : fn())
-      const synthRaw = await invokeSynth(() => bridgeClient.delegateStream({
+      const synthPayload = {
         prompt: synthPrompt,
         count: 1,
         model,
         effort: synthesisEffort,
         mode: 'readonly',
         files: [],
-      }, { signal, jobTimeoutMs, idleTimeoutMs }))
+      }
+      if (synthFollowup) synthPayload.followup = synthFollowup
+      let synthRaw
+      try {
+        synthRaw = await invokeSynth(() => bridgeClient.delegateStream(synthPayload, { signal, jobTimeoutMs, idleTimeoutMs }))
+      } catch (synthErr) {
+        if (synthPayload.followup && /上次任务不可用/.test(synthErr?.message || '')) {
+          delete synthPayload.followup
+          synthRaw = await invokeSynth(() => bridgeClient.delegateStream(synthPayload, { signal, jobTimeoutMs, idleTimeoutMs }))
+        } else {
+          throw synthErr
+        }
+      }
       consolidatedSummary = synthRaw.summary || ''
-      if (synthRaw.followup) latestFollowup = synthRaw.followup
+      if (synthRaw.followup) {
+        latestFollowup = synthRaw.followup
+        roleFollowups.__synthesis__ = synthRaw.followup
+      }
     } catch {
       // If synthesis fails, still deliver all raw subagent replies gracefully
       consolidatedSummary = subagentReplies.map(r => `### ${r.role} (${r.effort})\n${r.content}`).join('\n\n')
@@ -479,6 +558,10 @@ async function executeLocalOrchestration({
     ignored_readonly_changes: ignoredReadonlySet.size ? [...ignoredReadonlySet] : undefined,
     diffs,
     followup: latestFollowup,
+    role_followups: Object.keys(roleFollowups).length ? roleFollowups : undefined,
+    role_followups_used: Object.keys(roleFollowupsUsed).length ? roleFollowupsUsed : undefined,
+    reused_role_chains: reusedNativeCount,
+    recap_injected_branches: recapCount,
     agents,
     model,
     requestedEffort: subagents.map(s => s.effort).join('/'),
@@ -492,6 +575,7 @@ module.exports = {
   normalizeSubagents,
   shouldUseLocalOrchestrator,
   executeLocalOrchestration,
+  allocateSubagentContinuations,
   buildWriteScopeNotice,
   filterEditableChanges,
 }

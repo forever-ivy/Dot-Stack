@@ -468,7 +468,15 @@ function renderInspector() {
     if (pr.media_probed && pr.media_probed.length > 0) parts.push('<span>含音画指标</span>')
   }
   if (job.applied) parts.push('<span>已落盘</span>')
-  if (job.matched_session_reason || job.parent_followup) parts.push('<span>已续接</span>')
+  if (job.matched_session_reason || job.parent_followup) {
+    if (job.matched_session_reason === 'recovered_local_recap') {
+      parts.push('<span>摘要续接</span>')
+    } else if (job.result?.reused_role_chains > 0) {
+      parts.push(`<span>已续接(${job.result.reused_role_chains}/${job.count || job.result.reused_role_chains}原链)</span>`)
+    } else {
+      parts.push('<span>已续接</span>')
+    }
+  }
   $('detailMetaLine').innerHTML = parts.join('<span>·</span>')
 
   $('cancelJobBtn').hidden = job.status !== 'running'

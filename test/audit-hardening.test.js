@@ -307,3 +307,142 @@ test('P1 & P2: Editable scope filtering, orchestrator expired followup recap, do
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('Context Reuse: per-role native followup chains across multi-agent turns + recap for new roles & account switches', async () => {
+  const calls = []
+  let simulateAccountSwitch = false
+
+  const mockBridge = http.createServer((req, res) => {
+    if (req.url === '/index.html') {
+      res.writeHead(200)
+      return res.end('<script>const UI_TOKEN = "77777777777777777777777777777777"</script>')
+    }
+    if (req.url === '/api/ui/delegate') {
+      let raw = ''
+      req.on('data', c => { raw += c })
+      req.on('end', () => {
+        const body = JSON.parse(raw)
+        calls.push({ prompt: body.prompt, followup: body.followup || null, effort: body.effort })
+
+        if (simulateAccountSwitch && body.followup) {
+          res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
+          res.write(JSON.stringify({ type: 'error', message: '上次任务不可用，请新建任务' }) + '\n')
+          return res.end()
+        }
+
+        let tag = 'synth'
+        if (body.prompt.includes('Role: tech_fact_qc')) tag = 'tech'
+        else if (body.prompt.includes('Role: editorial_experience')) tag = 'edit'
+        else if (body.prompt.includes('Role: audience_retention')) tag = 'aud'
+
+        const seq = calls.length
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
+        res.write(JSON.stringify({
+          type: 'result',
+          summary: `[${tag}_out_${seq}] Detailed finding for ${tag}`,
+          changes: [],
+          followup: `dot_${tag}_${seq}`,
+          agents: [],
+          model: body.model,
+          requestedEffort: body.effort,
+        }) + '\n')
+        res.end()
+      })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise(r => mockBridge.listen(0, '127.0.0.1', r))
+  const bridgePort = mockBridge.address().port
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dot-stack-ctx-'))
+  const stack = createDotStack({
+    skipDotEnv: true,
+    mcpPort: 0,
+    uiEnabled: false,
+    bridgePort,
+    dataDir,
+  })
+  const { mcpPort } = await stack.start()
+
+  const callTool = async (name, args) => {
+    const r = await rawHttp({
+      port: mcpPort,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })
+    const parsed = JSON.parse(r.body)
+    return { isError: Boolean(parsed.result.isError), data: JSON.parse(parsed.result.content[0].text) }
+  }
+
+  try {
+    // Turn 1: 2 roles + synthesis -> produces dedicated role_followups for tech_fact_qc, editorial_experience, and __synthesis__
+    const t1Sub = await callTool('dot_delegate_async', {
+      prompt: '第一轮评估 EP01',
+      session: 'ep01-thread',
+      subagents: [
+        { role: 'tech_fact_qc', effort: 'high', prompt: 'Check facts & audio' },
+        { role: 'editorial_experience', effort: 'xhigh', prompt: 'Check pacing' },
+      ],
+    })
+    const t1 = await callTool('dot_job', { job_id: t1Sub.data.job_id, wait_seconds: 5 })
+    assert.equal(t1.data.status, 'done')
+    const roleMap1 = t1.data.result.role_followups
+    assert.ok(roleMap1.tech_fact_qc.startsWith('dot_tech_'))
+    assert.ok(roleMap1.editorial_experience.startsWith('dot_edit_'))
+    assert.ok(roleMap1.__synthesis__.startsWith('dot_synth_'))
+
+    // Turn 2: Auto-matched via session='ep01-thread' (no followup passed!), adds a 3rd new role 'audience_retention'
+    calls.length = 0
+    const t2Sub = await callTool('dot_delegate_async', {
+      prompt: '第二轮追问：高潮段改完后留存如何？',
+      session: 'ep01-thread',
+      subagents: [
+        { role: 'tech_fact_qc', effort: 'high', prompt: 'Recheck climax timing' },
+        { role: 'editorial_experience', effort: 'xhigh', prompt: 'Recheck climax pacing' },
+        { role: 'audience_retention', effort: 'medium', prompt: 'Estimate retention curve' },
+      ],
+    })
+    const t2 = await callTool('dot_job', { job_id: t2Sub.data.job_id, wait_seconds: 5 })
+    assert.equal(t2.data.status, 'done')
+    assert.equal(t2.data.result.reused_role_chains, 2)
+    assert.equal(t2.data.result.recap_injected_branches, 1)
+
+    const techCall2 = calls.find(c => c.prompt.includes('Role: tech_fact_qc'))
+    const editCall2 = calls.find(c => c.prompt.includes('Role: editorial_experience'))
+    const audCall2 = calls.find(c => c.prompt.includes('Role: audience_retention'))
+    const synthCall2 = calls.find(c => c.prompt.includes('Consolidate the independent outputs'))
+
+    // Both original roles resumed their EXACT own native thread chains!
+    assert.equal(techCall2.followup, roleMap1.tech_fact_qc)
+    assert.equal(editCall2.followup, roleMap1.editorial_experience)
+    assert.equal(synthCall2.followup, roleMap1.__synthesis__)
+    // New 3rd role got automatic multi-turn history recap so it didn't start cold!
+    assert.equal(audCall2.followup, null)
+    assert.match(audCall2.prompt, /\[Continued Context from Previous Dot Turn\]/)
+
+    // Turn 3: Simulate account switch (all old dot_* chains rejected) -> falls back to role-specific local recap!
+    calls.length = 0
+    simulateAccountSwitch = true
+    const t3Sub = await callTool('dot_delegate_async', {
+      prompt: '换号后第三轮继续确认',
+      session: 'ep01-thread',
+      subagents: [
+        { role: 'tech_fact_qc', effort: 'high', prompt: 'Final check' },
+      ],
+    })
+    // First attempt with followup gets rejected, retry without followup succeeds once we clear flag on retry
+    // Wait: keep simulateAccountSwitch=true because retry omits body.followup!
+    const t3 = await callTool('dot_job', { job_id: t3Sub.data.job_id, wait_seconds: 5 })
+    assert.equal(t3.data.status, 'done')
+    assert.equal(t3.data.matched_session_reason, 'recovered_local_recap')
+    const retriedCall = calls.find(c => c.followup === null && c.prompt.includes('Role: tech_fact_qc'))
+    assert.ok(retriedCall)
+    assert.match(retriedCall.prompt, /Your Prior Role Findings \(tech_fact_qc\)/)
+  } finally {
+    await stack.stop()
+    await new Promise(r => mockBridge.close(r))
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})

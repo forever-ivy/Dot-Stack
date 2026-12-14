@@ -11,6 +11,7 @@ const {
   inferSubagentCount,
   inferTaskMode,
   findMatchingConversation,
+  findJobByFollowup,
   advanceStaleFollowup,
   buildLocalHistoryRecap,
 } = require('./router')
@@ -197,6 +198,7 @@ class JobRunner extends EventEmitter {
     let matchedSessionReason = null
     const allJobs = Object.values(this.jobStore.jobs || {})
 
+    let parentJob = null
     if (followup !== undefined) {
       if (!followup.startsWith('dot_')) {
         throw new Error('followup must be a dot_<uuid> chain id returned by a previous job')
@@ -206,6 +208,7 @@ class JobRunner extends EventEmitter {
         followup = advanced.followup
         matchedSessionReason = 'advanced_chain'
       }
+      parentJob = findJobByFollowup(followup, allJobs)
     } else if (!forceNewSession && settings.auto_match_session) {
       const matched = findMatchingConversation({
         prompt,
@@ -218,9 +221,11 @@ class JobRunner extends EventEmitter {
       })
       if (matched) {
         followup = matched.followup
+        parentJob = matched.job || findJobByFollowup(followup, allJobs)
         matchedSessionReason = matched.reason
       }
     }
+    const parentRoleFollowups = parentJob?.result?.role_followups || null
 
     // Preset resolution (when caller or panel selects a preset and explicit subagents[] aren't passed)
     const explicitSubagents = Array.isArray(rawArgs.subagents) && rawArgs.subagents.length > 0
@@ -329,6 +334,7 @@ class JobRunner extends EventEmitter {
       packingReport: packed.packingReport,
       files,
       followup,
+      parentRoleFollowups,
       includeFullContent,
       structuredReplies,
       settings,
@@ -432,6 +438,7 @@ class JobRunner extends EventEmitter {
           editableSlotNames: norm.editableSlotNames,
           readonlySlotNames: norm.readonlySlotNames,
           followup: norm.followup,
+          parentRoleFollowups: norm.parentRoleFollowups,
           synthesize: norm.synthesize,
           synthesisEffort: norm.synthesisEffort,
           model: norm.model,
@@ -439,7 +446,7 @@ class JobRunner extends EventEmitter {
           jobTimeoutMs: norm.settings.job_timeout_ms,
           idleTimeoutMs: norm.settings.idle_timeout_ms,
           runWithStreamSlot: (fn, sig) => this._runWithUpstreamSlot(fn, sig),
-          getHistoryRecap: fu => buildLocalHistoryRecap(fu, Object.values(this.jobStore.jobs || {})),
+          getHistoryRecap: (fu, roleSlug) => buildLocalHistoryRecap(fu, Object.values(this.jobStore.jobs || {}), { roleSlug }),
           onFollowupRecovered: hadRecap => {
             const job = this.jobStore.get(jobId)
             if (job && job.args) {
@@ -467,8 +474,16 @@ class JobRunner extends EventEmitter {
           },
         })
 
+        const currentJob = this.jobStore.get(jobId)
+        const nextArgs = currentJob?.args
+          ? {
+              ...currentJob.args,
+              roleFollowupsUsed: orchestrated.role_followups_used || null,
+            }
+          : undefined
         const updated = this.jobStore.update(jobId, {
           status: 'done',
+          ...(nextArgs ? { args: nextArgs } : {}),
           agents: orchestrated.agents,
           result: orchestrated,
           lastEventAt: new Date().toISOString(),
