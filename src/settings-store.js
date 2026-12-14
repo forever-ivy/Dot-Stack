@@ -1,7 +1,7 @@
 'use strict'
 
 const fs = require('node:fs')
-const { VALID_EFFORTS, VALID_SETTING_MODES, VALID_STRATEGIES, atomicWriteJson } = require('./config')
+const { VALID_EFFORTS, VALID_SETTING_EFFORTS, VALID_SYNTHESIS_EFFORTS, VALID_SETTING_MODES, VALID_STRATEGIES, atomicWriteJson } = require('./config')
 
 class SettingsStore {
   constructor(filePath, defaults) {
@@ -26,8 +26,8 @@ class SettingsStore {
   _validatePatch(patch, base) {
     const next = { ...base }
     if (patch.default_effort !== undefined) {
-      if (!VALID_EFFORTS.includes(patch.default_effort)) {
-        throw new Error(`Invalid default_effort: ${patch.default_effort}. Must be one of: ${VALID_EFFORTS.join(', ')}`)
+      if (!VALID_SETTING_EFFORTS.includes(patch.default_effort)) {
+        throw new Error(`Invalid default_effort: ${patch.default_effort}. Must be one of: ${VALID_SETTING_EFFORTS.join(', ')}`)
       }
       next.default_effort = patch.default_effort
     }
@@ -116,8 +116,8 @@ class SettingsStore {
       next.default_preset = p
     }
     if (patch.synthesis_effort !== undefined) {
-      if (!VALID_EFFORTS.includes(patch.synthesis_effort)) {
-        throw new Error(`synthesis_effort must be one of: ${VALID_EFFORTS.join(', ')}`)
+      if (!VALID_SYNTHESIS_EFFORTS.includes(patch.synthesis_effort)) {
+        throw new Error(`synthesis_effort must be one of: ${VALID_SYNTHESIS_EFFORTS.join(', ')}`)
       }
       next.synthesis_effort = patch.synthesis_effort
     }

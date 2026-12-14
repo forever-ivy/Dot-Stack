@@ -7,8 +7,8 @@ const BUILTIN_PRESETS = {
   code_review: {
     name: 'code_review',
     label: '代码审查',
-    strategy: 'parallel',
-    synthesize: true,
+    strategy: 'cloud',
+    synthesize: false,
     subagents: [
       {
         role: 'fact_edge_check',
@@ -27,8 +27,8 @@ const BUILTIN_PRESETS = {
   bug_hunt: {
     name: 'bug_hunt',
     label: 'Bug 根因',
-    strategy: 'parallel',
-    synthesize: true,
+    strategy: 'cloud',
+    synthesize: false,
     subagents: [
       {
         role: 'evidence_repro',
@@ -67,8 +67,8 @@ const BUILTIN_PRESETS = {
   media_qc: {
     name: 'media_qc',
     label: '音画审校',
-    strategy: 'parallel',
-    synthesize: true,
+    strategy: 'cloud',
+    synthesize: false,
     subagents: [
       {
         role: 'tech_fact_qc',
@@ -105,8 +105,8 @@ function loadPresets(presetsFile) {
           merged[key] = {
             name: key,
             label: val.label || key,
-            strategy: val.strategy === 'pipeline' ? 'pipeline' : 'parallel',
-            synthesize: val.synthesize !== undefined ? Boolean(val.synthesize) : (val.strategy !== 'pipeline'),
+            strategy: ['cloud', 'parallel', 'pipeline'].includes(val.strategy) ? val.strategy : 'cloud',
+            synthesize: val.synthesize !== undefined ? Boolean(val.synthesize) : false,
             subagents: val.subagents,
           }
         }

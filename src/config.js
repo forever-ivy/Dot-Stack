@@ -5,6 +5,8 @@ const os = require('node:os')
 const path = require('node:path')
 
 const VALID_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+const VALID_SETTING_EFFORTS = ['auto', ...VALID_EFFORTS]
+const VALID_SYNTHESIS_EFFORTS = ['none', ...VALID_EFFORTS]
 const VALID_MODES = ['readonly', 'workspace_write']
 const VALID_SETTING_MODES = ['auto', 'readonly', 'workspace_write']
 const VALID_STRATEGIES = ['auto', 'cloud', 'parallel', 'pipeline']
@@ -56,6 +58,16 @@ function parseBoolOpt(val, fallback) {
 
 function normalizeEffort(val, fallback) {
   if (typeof val === 'string' && VALID_EFFORTS.includes(val.trim())) return val.trim()
+  return fallback
+}
+
+function normalizeSettingEffort(val, fallback = 'auto') {
+  if (typeof val === 'string' && VALID_SETTING_EFFORTS.includes(val.trim())) return val.trim()
+  return fallback
+}
+
+function normalizeSynthesisEffort(val, fallback = 'none') {
+  if (typeof val === 'string' && VALID_SYNTHESIS_EFFORTS.includes(val.trim())) return val.trim()
   return fallback
 }
 
@@ -179,7 +191,7 @@ function loadConfig(overrides = {}) {
     maxJobs: overrides.maxJobs ?? parseIntOpt(env.DOT_MAX_JOBS, 50, { min: 5, max: 1000 }),
     jobTtlHours: overrides.jobTtlHours ?? parseIntOpt(env.DOT_JOB_TTL_HOURS, 72, { min: 1, max: 24 * 365 }),
     defaultSettings: {
-      default_effort: normalizeEffort(overrides.defaultEffort || env.DOT_DEFAULT_EFFORT, 'high'),
+      default_effort: normalizeSettingEffort(overrides.defaultEffort || env.DOT_DEFAULT_EFFORT, 'auto'),
       max_effort: normalizeOptionalEffort(overrides.maxEffort !== undefined ? overrides.maxEffort : env.DOT_MAX_EFFORT),
       default_count: normalizeDefaultCount(overrides.defaultCount !== undefined ? overrides.defaultCount : env.DOT_DEFAULT_COUNT, 'auto'),
       default_model: overrides.defaultModel || env.DOT_DEFAULT_MODEL || 'gpt-6.3-astra',
@@ -192,7 +204,7 @@ function loadConfig(overrides = {}) {
       auto_match_session: overrides.autoMatchSession ?? parseBoolOpt(env.DOT_AUTO_MATCH_SESSION, true),
       default_strategy: VALID_STRATEGIES.includes(overrides.defaultStrategy || env.DOT_DEFAULT_STRATEGY) ? (overrides.defaultStrategy || env.DOT_DEFAULT_STRATEGY) : 'auto',
       default_preset: String(overrides.defaultPreset || env.DOT_DEFAULT_PRESET || 'auto').trim() || 'auto',
-      synthesis_effort: normalizeEffort(overrides.synthesisEffort || env.DOT_SYNTHESIS_EFFORT, 'low'),
+      synthesis_effort: normalizeSynthesisEffort(overrides.synthesisEffort || env.DOT_SYNTHESIS_EFFORT, 'none'),
       anti_downgrade_retry: overrides.antiDowngradeRetry ?? parseBoolOpt(env.DOT_ANTI_DOWNGRADE_RETRY, true),
     },
   }
@@ -208,6 +220,8 @@ function atomicWriteJson(filePath, data) {
 
 module.exports = {
   VALID_EFFORTS,
+  VALID_SETTING_EFFORTS,
+  VALID_SYNTHESIS_EFFORTS,
   VALID_MODES,
   VALID_SETTING_MODES,
   VALID_STRATEGIES,

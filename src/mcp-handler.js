@@ -1,6 +1,6 @@
 'use strict'
 
-const { VALID_EFFORTS, VALID_MODES, VALID_SETTING_MODES, VALID_STRATEGIES } = require('./config')
+const { VALID_EFFORTS, VALID_SETTING_EFFORTS, VALID_SYNTHESIS_EFFORTS, VALID_MODES, VALID_SETTING_MODES, VALID_STRATEGIES } = require('./config')
 const { listPresetSummaries } = require('./presets')
 const pkg = require('../package.json')
 
@@ -124,8 +124,8 @@ function buildToolDefinitions(settingsStore, presetsFile) {
           },
           synthesis_effort: {
             type: 'string',
-            enum: VALID_EFFORTS,
-            description: 'Effort level for final synthesis pass (default: "low").',
+            enum: VALID_SYNTHESIS_EFFORTS,
+            description: 'Effort level for final synthesis pass, or "none" (default, saves 1 extra cloud delegate call by letting the local host merge replies).',
           },
           session: {
             type: 'string',
@@ -245,7 +245,7 @@ function buildToolDefinitions(settingsStore, presetsFile) {
         type: 'object',
         additionalProperties: false,
         properties: {
-          default_effort: { type: 'string', enum: VALID_EFFORTS },
+          default_effort: { type: 'string', enum: VALID_SETTING_EFFORTS },
           max_effort: {
             type: 'string',
             enum: ['none', ...VALID_EFFORTS],
@@ -265,7 +265,8 @@ function buildToolDefinitions(settingsStore, presetsFile) {
           panel_override: { type: 'boolean' },
           auto_match_session: { type: 'boolean' },
           default_strategy: { type: 'string', enum: VALID_STRATEGIES },
-          synthesis_effort: { type: 'string', enum: VALID_EFFORTS },
+          synthesis_effort: { type: 'string', enum: VALID_SYNTHESIS_EFFORTS },
+          anti_downgrade_retry: { type: 'boolean' },
           reset: { type: 'boolean' },
         },
       },

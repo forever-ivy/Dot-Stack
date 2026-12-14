@@ -59,6 +59,20 @@ function inferSubagentCount(prompt, callerCount) {
   return 2
 }
 
+const DEEP_TASK_CUE_RE = /(架构|安全|并发|死锁|性能|根因|深度|全面|重构|漏洞|内存泄漏|architecture|security|concurrency|deadlock|root\s+cause|deep|comprehensive|refactor|audit)/i
+
+function inferTaskEffort(prompt, files = []) {
+  const text = String(prompt || '').trim()
+  const hasFiles = Array.isArray(files) && files.length > 0
+  if (!hasFiles && text.length <= 48 && !DEEP_TASK_CUE_RE.test(text)) {
+    return 'low'
+  }
+  if (!hasFiles && text.length < 400 && !DEEP_TASK_CUE_RE.test(text)) {
+    return 'medium'
+  }
+  return 'high'
+}
+
 function inferTaskMode(prompt, files, callerMode) {
   if (!Array.isArray(files) || files.length === 0) return 'readonly'
   const text = String(prompt || '')
@@ -297,6 +311,7 @@ function buildLocalHistoryRecap(followupOrJobId, jobs = [], { roleSlug = null } 
 
 module.exports = {
   inferSubagentCount,
+  inferTaskEffort,
   inferTaskMode,
   findMatchingConversation,
   findJobByFollowup,

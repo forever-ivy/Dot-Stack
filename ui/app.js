@@ -156,10 +156,10 @@ function populateGuideSnippets() {
     '   - 切勿把大段文件内容塞进 MCP JSON！直接给 `dot_delegate_async` 传本机绝对路径 `workspace_root`，并按需填 `editable_paths`（允许修改的文件）、`readonly_paths`（参考代码/日志，超出 20 个自动合并）、`include_git_diff: true`、`include_repo_map: true`。',
     '   - 若有报错或测试日志，直接放进 `command_outputs: [{ name, content }]`。',
     '   - 若涉及视频/音频审查，传 `media_paths: ["相对路径.mp4"]`，Dot-Stack 会自动用本机 ffmpeg 抽客观音画指标 `media_metrics.txt`。',
-    '2. 单次调用编排：',
+    '2. 单次调用编排（省额度优先）：',
     '   - 对同一问题只调用 **1 次** `dot_delegate_async`，传简短稳定的 `session` 名称以便自动识别并续接原对话。',
-    '   - 按任务场景选用预设 `preset`：`code_review` / `bug_hunt` / `implement`（流水线实现+复核）/ `media_qc`；或自定义 `subagents: [{ role, prompt, effort }]`。',
-    '   - 未显式要求时不要覆盖 `effort` 与 `model`（由本地面板主 Effort 统一控制，预设辅助子代理会自动降一档省额度）。',
+    '   - 按场景选用预设 `preset`：`code_review` / `bug_hunt` / `media_qc`（单次云端合并多角色，省 50% 额度）/ `implement`（流水线实现+复核）。',
+    '   - 面板为「Effort · 自动」时，对简单提取/选数/小改动可传 `effort: "low"` 或 `"medium"` 省额度；面板锁死固定档位时请勿强传 `model` 与高档 `effort`。',
     '3. 等待结果：调用 `dot_job(job_id, wait_seconds: 20)` 长轮询直至 `done`。',
     '4. 半自动落盘与验证闭环（硬上限最多自动回炉 2 轮）：',
     '   - 审阅返回的 `diffs` 与 `subagent_replies`；若改动合理且无破坏风险，直接调用 `dot_apply(job_id)` 原子写回本机文件，然后立刻在本机跑测试/构建验证。',
@@ -217,8 +217,9 @@ function renderControls() {
   const s = state.settings
 
   const effSel = $('defaultEffortSelect')
-  effSel.innerHTML = efforts.map(e => `<option value="${e}">Effort · ${e}</option>`).join('')
-  effSel.value = s.default_effort
+  effSel.innerHTML = '<option value="auto">Effort · 自动</option>' +
+    efforts.map(e => `<option value="${e}">Effort · ${e}</option>`).join('')
+  effSel.value = s.default_effort || 'auto'
 
   $('defaultCountSelect').value = String(s.default_count)
   $('defaultModeSelect').value = s.default_mode
@@ -232,8 +233,9 @@ function renderControls() {
   presetSel.value = s.default_preset || 'auto'
 
   const synthSel = $('synthesisEffortSelect')
-  synthSel.innerHTML = efforts.map(e => `<option value="${e}">${e}</option>`).join('')
-  synthSel.value = s.synthesis_effort || 'low'
+  synthSel.innerHTML = '<option value="none">不额外汇总 (省额度)</option>' +
+    efforts.map(e => `<option value="${e}">${e}</option>`).join('')
+  synthSel.value = s.synthesis_effort || 'none'
 
   const models = state.sys.models || [s.default_model]
   const defModelSel = $('defaultModelSelect')
@@ -256,7 +258,7 @@ function renderControls() {
 
   // Debug modal
   const taskEffort = $('taskEffort')
-  taskEffort.innerHTML = `<option value="">默认 (${s.default_effort})</option>` +
+  taskEffort.innerHTML = `<option value="">默认 (${s.default_effort === 'auto' ? '自动' : s.default_effort})</option>` +
     efforts.map(e => `<option value="${e}">${e}</option>`).join('')
   const taskModel = $('taskModel')
   taskModel.innerHTML = models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('')

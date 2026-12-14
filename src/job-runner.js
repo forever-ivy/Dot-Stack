@@ -9,6 +9,7 @@ const { buildDiffsForChanges } = require('./diff')
 const { decoratePromptForSubagentReplies, parseSubagentReplies } = require('./subagent-parser')
 const {
   inferSubagentCount,
+  inferTaskEffort,
   inferTaskMode,
   findMatchingConversation,
   findJobByFollowup,
@@ -19,6 +20,7 @@ const {
   parseInlineSubagents,
   normalizeSubagents,
   shouldUseLocalOrchestrator,
+  buildCloudRolePackPrompt,
   executeLocalOrchestration,
   buildWriteScopeNotice,
   filterEditableChanges,
@@ -179,9 +181,16 @@ class JobRunner extends EventEmitter {
       throw new Error('model must be a valid GPT text model id (e.g. gpt-6.3-astra)')
     }
 
-    const requestedEffort = usePanelOverride
-      ? settings.default_effort
-      : (rawArgs.effort !== undefined ? rawArgs.effort : settings.default_effort)
+    let requestedEffort
+    if (usePanelOverride && settings.default_effort !== 'auto') {
+      requestedEffort = settings.default_effort
+    } else if (rawArgs.effort !== undefined && rawArgs.effort !== '' && rawArgs.effort !== 'auto') {
+      requestedEffort = rawArgs.effort
+    } else if (settings.default_effort && settings.default_effort !== 'auto') {
+      requestedEffort = settings.default_effort
+    } else {
+      requestedEffort = inferTaskEffort(prompt, files)
+    }
     if (!VALID_EFFORTS.includes(requestedEffort)) {
       throw new Error(`effort must be one of: ${VALID_EFFORTS.join(', ')}`)
     }
@@ -279,6 +288,7 @@ class JobRunner extends EventEmitter {
       strategy,
       subagents,
       defaultStrategy: settings.default_strategy,
+      hasParentRoleFollowups: Boolean(parentRoleFollowups && subagents && subagents.some(s => parentRoleFollowups[s.slug] || parentRoleFollowups[s.role])),
     })
 
     let finalSubagents = subagents
@@ -298,14 +308,13 @@ class JobRunner extends EventEmitter {
     }
 
     const effectiveCount = finalSubagents ? finalSubagents.length : count
-    const synthesize = rawArgs.synthesize !== undefined
+    const synthReq = rawArgs.synthesis_effort || settings.synthesis_effort || 'none'
+    const wantsCloudSynth = rawArgs.synthesize !== undefined
       ? Boolean(rawArgs.synthesize)
-      : (resolvedPreset ? resolvedPreset.synthesize : orchDecision.mode === 'parallel')
-    const synthReq = rawArgs.synthesis_effort || settings.synthesis_effort || 'low'
-    const synthesisEffort = clampEffortToCap(
-      VALID_EFFORTS.includes(synthReq) ? synthReq : 'low',
-      settings.max_effort,
-    ).applied
+      : (synthReq !== 'none' && (resolvedPreset ? resolvedPreset.synthesize : orchDecision.mode === 'parallel'))
+    const effectiveSynthBase = synthReq !== 'none' && VALID_EFFORTS.includes(synthReq) ? synthReq : 'low'
+    const synthesisEffort = clampEffortToCap(effectiveSynthBase, settings.max_effort).applied
+    const synthesize = wantsCloudSynth
 
     // Default include_full_content to false when localFileMap exists so host saves context tokens (uses dot_apply instead)
     const includeFullContent = rawArgs.include_full_content !== undefined
@@ -526,13 +535,16 @@ class JobRunner extends EventEmitter {
       return
     }
 
-    // Branch B: Standard single-session cloud delegation
+    // Branch B: Standard single-session cloud delegation (also packs homogeneous subagent roles into 1 single cloud call to save 50% quota)
+    const rolePackedPrompt = (norm.subagents && norm.subagents.length > 0)
+      ? buildCloudRolePackPrompt(norm.prompt, norm.subagents)
+      : norm.prompt
     const quarantinePrefix = norm.quarantinedRecapAnchor
       ? buildLocalHistoryRecap(norm.quarantinedRecapAnchor, Object.values(this.jobStore.jobs || {}))
       : ''
     const baseBranchBPrompt = quarantinePrefix
-      ? `${quarantinePrefix}${norm.prompt}`.slice(0, 32000)
-      : norm.prompt
+      ? `${quarantinePrefix}${rolePackedPrompt}`.slice(0, 32000)
+      : rolePackedPrompt
     const scopeNotice = norm.mode === 'workspace_write'
       ? buildWriteScopeNotice(norm.editableSlotNames, norm.readonlySlotNames)
       : ''

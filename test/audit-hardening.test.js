@@ -363,6 +363,7 @@ test('Context Reuse: per-role native followup chains across multi-agent turns + 
     uiEnabled: false,
     bridgePort,
     dataDir,
+    synthesisEffort: 'low',
   })
   const { mcpPort } = await stack.start()
 
@@ -570,6 +571,126 @@ test('Anti-Downgrade: recovers from tainted followup downgraded to gpt-5.6-luna,
     assert.match(seen[0].prompt, /\[Continued Context from Previous Dot Turn\]/)
     assert.equal(d4.data.model, 'gpt-6.3-astra')
     assert.ok(d4.data.followup)
+  } finally {
+    await stack.stop()
+    await new Promise(r => mockBridge.close(r))
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('Quota Optimization: auto effort scaling, single-call cloud role packing (50% fewer calls), and zero-cost default synthesis', async () => {
+  const upstreamCalls = []
+  const mockBridge = http.createServer((req, res) => {
+    if (req.url === '/index.html') {
+      res.writeHead(200)
+      return res.end('<script>const UI_TOKEN = "99999999999999999999999999999999"</script>')
+    }
+    if (req.url === '/api/ui/delegate') {
+      let raw = ''
+      req.on('data', c => { raw += c })
+      req.on('end', () => {
+        const body = JSON.parse(raw)
+        upstreamCalls.push({ count: body.count, effort: body.effort, prompt: body.prompt })
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
+        res.write(JSON.stringify({
+          type: 'result',
+          summary: '### [Subagent: r1]\nOut 1\n\n### [Subagent: r2]\nOut 2\n\n### [Summary]\nMerged.',
+          changes: [],
+          followup: `dot_q_${upstreamCalls.length}`,
+          agents: [],
+          model: body.model,
+          requestedEffort: body.effort,
+        }) + '\n')
+        res.end()
+      })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise(r => mockBridge.listen(0, '127.0.0.1', r))
+  const bridgePort = mockBridge.address().port
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dot-stack-quota-'))
+  const stack = createDotStack({
+    skipDotEnv: true,
+    mcpPort: 0,
+    uiEnabled: false,
+    bridgePort,
+    dataDir,
+  })
+  const { mcpPort } = await stack.start()
+
+  const callTool = async (name, args) => {
+    const r = await rawHttp({
+      port: mcpPort,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })
+    const parsed = JSON.parse(r.body)
+    return { isError: Boolean(parsed.result.isError), data: JSON.parse(parsed.result.content[0].text) }
+  }
+
+  try {
+    // 1) Default effort is 'auto': lightweight task passing effort='low' is NOT forced up to high/max!
+    const sLow = await callTool('dot_delegate_async', {
+      prompt: 'Pick 300 random integers from 1 to 355',
+      effort: 'low',
+      count: 1,
+      new_session: true,
+    })
+    assert.equal(sLow.data.effort, 'low')
+    await callTool('dot_job', { job_id: sLow.data.job_id, wait_seconds: 5 })
+
+    // Short greeting without explicit effort auto-infers 'low'
+    const sHi = await callTool('dot_delegate_async', { prompt: 'hi', count: 1, new_session: true })
+    assert.equal(sHi.data.effort, 'low')
+    await callTool('dot_job', { job_id: sHi.data.job_id, wait_seconds: 5 })
+
+    // 2) code_review preset packs 2 specialist roles into 1 SINGLE upstream cloud delegate call (count=2)!
+    upstreamCalls.length = 0
+    const sRev = await callTool('dot_delegate_async', {
+      prompt: '审查 auth.js 的改动',
+      preset: 'code_review',
+      files: [{ name: 'auth.js', content: 'module.exports = {}\n' }],
+      new_session: true,
+    })
+    const dRev = await callTool('dot_job', { job_id: sRev.data.job_id, wait_seconds: 5 })
+    assert.equal(dRev.data.status, 'done')
+    assert.equal(upstreamCalls.length, 1) // 1 call instead of 3 (50% quota savings!)
+    assert.equal(upstreamCalls[0].count, 2)
+    assert.match(upstreamCalls[0].prompt, /fact_edge_check/)
+    assert.match(upstreamCalls[0].prompt, /arch_design_review/)
+
+    // 3) Homogeneous custom subagents (both 'high') ALSO pack into 1 SINGLE cloud call!
+    upstreamCalls.length = 0
+    const sHomo = await callTool('dot_delegate_async', {
+      prompt: '升级节奏规划',
+      new_session: true,
+      subagents: [
+        { role: 'rhythm_director', effort: 'high', prompt: 'Plan rhythm' },
+        { role: 'audio_architect', effort: 'high', prompt: 'Plan audio' },
+      ],
+    })
+    const dHomo = await callTool('dot_job', { job_id: sHomo.data.job_id, wait_seconds: 5 })
+    assert.equal(dHomo.data.status, 'done')
+    assert.equal(upstreamCalls.length, 1)
+    assert.equal(upstreamCalls[0].count, 2)
+
+    // 4) Heterogeneous custom subagents (low + high) run 2 local calls with ZERO extra synthesis call by default!
+    upstreamCalls.length = 0
+    const sHet = await callTool('dot_delegate_async', {
+      prompt: '分档检查',
+      new_session: true,
+      subagents: [
+        { role: 'typo_check', effort: 'low', prompt: 'Check typos' },
+        { role: 'deep_arch', effort: 'high', prompt: 'Check architecture' },
+      ],
+    })
+    const dHet = await callTool('dot_job', { job_id: sHet.data.job_id, wait_seconds: 5 })
+    assert.equal(dHet.data.status, 'done')
+    assert.equal(upstreamCalls.length, 2) // Only 2 calls, no 3rd cloud synthesis call!
+    assert.ok(dHet.data.result.consolidated_summary.includes('typo_check'))
   } finally {
     await stack.stop()
     await new Promise(r => mockBridge.close(r))

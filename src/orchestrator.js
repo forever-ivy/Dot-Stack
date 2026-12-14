@@ -89,7 +89,7 @@ function normalizeSubagents(rawSubagents, { defaultEffort, maxEffort, defaultMod
   })
 }
 
-function shouldUseLocalOrchestrator({ strategy, subagents, defaultStrategy }) {
+function shouldUseLocalOrchestrator({ strategy, subagents, defaultStrategy, hasParentRoleFollowups = false }) {
   const effective = strategy && strategy !== 'auto' ? strategy : defaultStrategy
   if (effective === 'parallel' || effective === 'pipeline') {
     return { useLocal: true, mode: effective }
@@ -97,11 +97,29 @@ function shouldUseLocalOrchestrator({ strategy, subagents, defaultStrategy }) {
   if (effective === 'cloud') {
     return { useLocal: false, mode: 'cloud' }
   }
-  // auto: use local orchestrator whenever explicit/parsed subagents exist
+  // auto: only split into multiple local upstream calls when subagents genuinely differ in effort/model/mode
+  // or are resuming dedicated per-role thread chains; homogeneous roles pack into 1 single cloud delegate call (saves 50% quota!)
   if (Array.isArray(subagents) && subagents.length >= 1) {
-    return { useLocal: true, mode: 'parallel' }
+    const distinctSpecs = new Set(subagents.map(s => `${s.effort}|${s.model}|${s.mode}`))
+    if (distinctSpecs.size > 1 || hasParentRoleFollowups) {
+      return { useLocal: true, mode: 'parallel' }
+    }
   }
   return { useLocal: false, mode: 'cloud' }
+}
+
+function buildCloudRolePackPrompt(overallPrompt, subagents = []) {
+  if (!Array.isArray(subagents) || subagents.length === 0) return overallPrompt
+  const roleLines = subagents.map((s, idx) => {
+    const cleanInst = String(s.prompt || '').split('\n\nUser Task:\n')[0].trim()
+    return `${idx + 1}. Role "${s.role}": ${cleanInst}`
+  })
+  return [
+    overallPrompt,
+    '',
+    `[Subagent Role Assignments — Spawn ${subagents.length} parallel subagents matching these exact roles]`,
+    ...roleLines,
+  ].join('\n').slice(0, 32000)
 }
 
 function buildWriteScopeNotice(editableSlotNames = [], readonlySlotNames = []) {
@@ -658,6 +676,7 @@ module.exports = {
   parseInlineSubagents,
   normalizeSubagents,
   shouldUseLocalOrchestrator,
+  buildCloudRolePackPrompt,
   executeLocalOrchestration,
   allocateSubagentContinuations,
   buildWriteScopeNotice,
