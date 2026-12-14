@@ -7,6 +7,7 @@ const state = {
   selectedJobId: null,
   selectedJob: null,
   showRawSummary: false,
+  promptExpanded: false,
   autoFollow: true,
   files: [],
   filter: 'all',
@@ -191,6 +192,23 @@ function renderHeader() {
   const running = state.jobs.filter(j => j.status === 'running').length
   const maxC = state.settings?.max_concurrency ?? 2
   $('concurrencyBadge').textContent = `${running}/${maxC}`
+  if ($('topBridgeDot')) $('topBridgeDot').className = ok ? 'status-dot sm' : 'status-dot sm offline'
+  if ($('topConcurrencyBadge')) $('topConcurrencyBadge').textContent = `${running}/${maxC}`
+}
+
+function syncHeaderPillLabels() {
+  const effSel = $('defaultEffortSelect')
+  const cntSel = $('defaultCountSelect')
+  const modeSel = $('defaultModeSelect')
+  if ($('effortPillLabel') && effSel?.selectedOptions?.[0]) {
+    $('effortPillLabel').textContent = effSel.selectedOptions[0].textContent
+  }
+  if ($('countPillLabel') && cntSel?.selectedOptions?.[0]) {
+    $('countPillLabel').textContent = cntSel.selectedOptions[0].textContent
+  }
+  if ($('modePillLabel') && modeSel?.selectedOptions?.[0]) {
+    $('modePillLabel').textContent = modeSel.selectedOptions[0].textContent
+  }
 }
 
 function renderControls() {
@@ -204,6 +222,7 @@ function renderControls() {
 
   $('defaultCountSelect').value = String(s.default_count)
   $('defaultModeSelect').value = s.default_mode
+  syncHeaderPillLabels()
   $('defaultStrategySelect').value = s.default_strategy || 'auto'
 
   const presets = state.sys.presets || []
@@ -416,7 +435,18 @@ function renderInspector() {
   $('waitingView').hidden = true
   $('inspectorView').hidden = false
 
-  $('detailPrompt').textContent = job.prompt || job.task || ''
+  const promptEl = $('detailPrompt')
+  const toggleBtn = $('togglePromptBtn')
+  promptEl.textContent = job.prompt || job.task || ''
+  promptEl.classList.toggle('clamped', !state.promptExpanded)
+  toggleBtn.textContent = state.promptExpanded ? '收起' : '展开全文'
+  requestAnimationFrame(() => {
+    if (state.promptExpanded) {
+      toggleBtn.hidden = false
+    } else {
+      toggleBtn.hidden = promptEl.scrollHeight <= promptEl.clientHeight + 2
+    }
+  })
 
   const stText = STATUS_LABEL[job.status] || job.status
   const stratLabel = job.strategy === 'parallel' ? '本地并行' : job.strategy === 'pipeline' ? '流水线' : null
@@ -498,6 +528,7 @@ async function loadJobs() {
 async function selectJob(id) {
   state.selectedJobId = id
   state.showRawSummary = false
+  state.promptExpanded = false
   closeMobileDrawer()
   try {
     const res = await api(`/api/jobs/${encodeURIComponent(id)}`)
@@ -675,9 +706,19 @@ function bindEvents() {
     $('toggleSettingsBtn').classList.toggle('active', !p.hidden)
   })
 
-  $('defaultEffortSelect').addEventListener('change', e => patchSettings({ default_effort: e.target.value }))
-  $('defaultCountSelect').addEventListener('change', e => patchSettings({ default_count: e.target.value === 'auto' ? 'auto' : Number(e.target.value) }))
-  $('defaultModeSelect').addEventListener('change', e => patchSettings({ default_mode: e.target.value }))
+  $('defaultEffortSelect').addEventListener('change', e => { syncHeaderPillLabels(); patchSettings({ default_effort: e.target.value }) })
+  $('defaultCountSelect').addEventListener('change', e => { syncHeaderPillLabels(); patchSettings({ default_count: e.target.value === 'auto' ? 'auto' : Number(e.target.value) }) })
+  $('defaultModeSelect').addEventListener('change', e => { syncHeaderPillLabels(); patchSettings({ default_mode: e.target.value }) })
+
+  const togglePromptExpand = () => {
+    if ($('togglePromptBtn').hidden && !state.promptExpanded) return
+    state.promptExpanded = !state.promptExpanded
+    renderInspector()
+  }
+  $('togglePromptBtn').addEventListener('click', togglePromptExpand)
+  $('detailPrompt').addEventListener('click', () => {
+    if (!state.promptExpanded && !$('togglePromptBtn').hidden) togglePromptExpand()
+  })
   $('defaultPresetSelect').addEventListener('change', e => patchSettings({ default_preset: e.target.value }))
   $('defaultStrategySelect').addEventListener('change', e => patchSettings({ default_strategy: e.target.value }))
   $('synthesisEffortSelect').addEventListener('change', e => patchSettings({ synthesis_effort: e.target.value }))
