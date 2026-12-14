@@ -7,34 +7,51 @@ const { JobStore } = require('./job-store')
 const { BridgeClient } = require('./bridge-client')
 const { JobRunner } = require('./job-runner')
 const { createMcpHandler } = require('./mcp-handler')
-const { createUiServer, readBodyWithLimit } = require('./ui-server')
+const { createUiServer, readBodyWithLimit, verifyLoopbackRequest } = require('./ui-server')
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost'])
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost'])
 
 function createDotStack(overrides = {}) {
   const config = loadConfig(overrides)
-  if (!LOOPBACK_HOSTS.has(config.mcpHost) && process.env.DOT_ALLOW_NON_LOOPBACK !== 'true') {
+  const allowNonLoopback = process.env.DOT_ALLOW_NON_LOOPBACK === 'true'
+  if (!LOOPBACK_HOSTS.has(config.mcpHost) && !allowNonLoopback) {
     throw new Error(`Refusing to bind MCP server to non-loopback host "${config.mcpHost}" because local workspace reading and dot_apply are enabled. Keep DOT_MCP_HOST=127.0.0.1.`)
+  }
+  if (!LOOPBACK_HOSTS.has(config.uiHost) && !allowNonLoopback) {
+    throw new Error(`Refusing to bind UI server to non-loopback host "${config.uiHost}". Keep DOT_UI_HOST=127.0.0.1.`)
   }
   const settingsStore = new SettingsStore(config.settingsFile, config.defaultSettings)
   const jobStore = new JobStore(config.jobsFile, { maxJobs: config.maxJobs, ttlHours: config.jobTtlHours })
   const bridgeClient = overrides.bridgeClient || new BridgeClient({ host: config.bridgeHost, port: config.bridgePort })
-  const jobRunner = new JobRunner({ bridgeClient, jobStore, settingsStore, presetsFile: config.presetsFile })
+  const jobRunner = new JobRunner({ bridgeClient, jobStore, settingsStore, presetsFile: config.presetsFile, dataDir: config.dataDir })
   const handleMcp = createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile: config.presetsFile })
 
-  // MCP HTTP Server: strictly serves /mcp only (safe for Tailscale Funnel exposure surface)
+  // MCP HTTP Server: strictly serves /mcp for local MCP clients (blocks cross-origin browser CSRF & DNS rebinding)
   const mcpServer = http.createServer(async (req, res) => {
+    const guard = verifyLoopbackRequest(req, {
+      allowNonLoopback,
+      requireJsonContentType: req.method === 'POST',
+    })
+    if (!guard.ok) {
+      res.writeHead(guard.status, { 'Content-Type': 'application/json' })
+      return res.end(JSON.stringify({ error: guard.error }))
+    }
+
     const pathname = (req.url || '/').split('?')[0]
     if (pathname !== '/mcp') {
       res.writeHead(404, { 'Content-Type': 'application/json' })
       return res.end('{"error":"not found"}')
     }
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'POST, GET, DELETE, OPTIONS',
+      const headers = {
+        'Access-Control-Allow-Methods': 'POST, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version',
-      })
+      }
+      if (guard.loopbackOrigin) {
+        headers['Access-Control-Allow-Origin'] = guard.loopbackOrigin
+        headers['Vary'] = 'Origin'
+      }
+      res.writeHead(204, headers)
       return res.end()
     }
     if (req.method === 'DELETE') {

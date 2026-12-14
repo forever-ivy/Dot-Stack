@@ -104,6 +104,38 @@ function shouldUseLocalOrchestrator({ strategy, subagents, defaultStrategy }) {
   return { useLocal: false, mode: 'cloud' }
 }
 
+function buildWriteScopeNotice(editableSlotNames = [], readonlySlotNames = []) {
+  if (!Array.isArray(readonlySlotNames) || readonlySlotNames.length === 0) return ''
+  if (!Array.isArray(editableSlotNames) || editableSlotNames.length === 0) return ''
+  return [
+    '',
+    '[Workspace Write Scope]',
+    `Editable files (ONLY modify these): ${editableSlotNames.join(', ')}`,
+    `Read-only reference context (DO NOT modify or include in file changes): ${readonlySlotNames.join(', ')}`,
+  ].join('\n')
+}
+
+function filterEditableChanges(changes = [], editableSlotNames = [], readonlySlotNames = []) {
+  if (!Array.isArray(changes) || changes.length === 0) {
+    return { kept: [], ignoredReadonly: [] }
+  }
+  if (!Array.isArray(readonlySlotNames) || readonlySlotNames.length === 0) {
+    return { kept: changes, ignoredReadonly: [] }
+  }
+  const readonlySet = new Set(readonlySlotNames)
+  const editableSet = editableSlotNames.length > 0 ? new Set(editableSlotNames) : null
+  const kept = []
+  const ignoredReadonly = []
+  for (const ch of changes) {
+    if (readonlySet.has(ch.name) || (editableSet && !editableSet.has(ch.name))) {
+      ignoredReadonly.push(ch.name)
+    } else {
+      kept.push(ch)
+    }
+  }
+  return { kept, ignoredReadonly }
+}
+
 async function runSingleSubagent({
   bridgeClient,
   spec,
@@ -113,6 +145,9 @@ async function runSingleSubagent({
   signal,
   jobTimeoutMs,
   idleTimeoutMs,
+  runWithStreamSlot,
+  getHistoryRecap,
+  onFollowupRecovered,
   onStatus,
   onProgress,
 }) {
@@ -141,9 +176,11 @@ async function runSingleSubagent({
   }
   if (followup) payload.followup = followup
 
+  const invoke = fn => (runWithStreamSlot ? runWithStreamSlot(fn, signal) : fn())
+
   let raw
   try {
-    raw = await bridgeClient.delegateStream(payload, {
+    raw = await invoke(() => bridgeClient.delegateStream(payload, {
       signal,
       jobTimeoutMs,
       idleTimeoutMs,
@@ -152,12 +189,17 @@ async function runSingleSubagent({
           onProgress?.(`[${spec.role}] ${ev.text}`)
         }
       },
-    })
+    }))
   } catch (err) {
     if (payload.followup && /上次任务不可用/.test(err?.message || '')) {
-      const retryPayload = { ...payload }
+      const recap = getHistoryRecap ? getHistoryRecap(payload.followup) : ''
+      const recoveredPrompt = recap
+        ? `${recap}${payload.prompt}`.slice(0, 32000)
+        : payload.prompt
+      const retryPayload = { ...payload, prompt: recoveredPrompt }
       delete retryPayload.followup
-      raw = await bridgeClient.delegateStream(retryPayload, {
+      onFollowupRecovered?.(Boolean(recap))
+      raw = await invoke(() => bridgeClient.delegateStream(retryPayload, {
         signal,
         jobTimeoutMs,
         idleTimeoutMs,
@@ -166,7 +208,7 @@ async function runSingleSubagent({
             onProgress?.(`[${spec.role}] ${ev.text}`)
           }
         },
-      })
+      }))
     } else {
       throw err
     }
@@ -206,6 +248,8 @@ async function executeLocalOrchestration({
   overallPrompt,
   subagents,
   files,
+  editableSlotNames = [],
+  readonlySlotNames = [],
   followup,
   synthesize,
   synthesisEffort,
@@ -213,11 +257,15 @@ async function executeLocalOrchestration({
   signal,
   jobTimeoutMs,
   idleTimeoutMs,
+  runWithStreamSlot,
+  getHistoryRecap,
+  onFollowupRecovered,
   onAgent,
   onProgress,
 }) {
   const results = []
   let currentFiles = Array.isArray(files) ? files.map(f => ({ ...f })) : []
+  const scopeNotice = buildWriteScopeNotice(editableSlotNames, readonlySlotNames)
 
   if (orchestrationMode === 'pipeline') {
     onProgress?.(`本地流水线调度：共 ${subagents.length} 个阶段顺序执行`)
@@ -238,6 +286,9 @@ async function executeLocalOrchestration({
           parts.push(`### Stage: ${p.role} (effort: ${p.effort})\n${p.content.slice(0, 6000)}`)
         }
       }
+      if (spec.mode === 'workspace_write' && scopeNotice) {
+        parts.push(scopeNotice)
+      }
       parts.push('\nAnswer thoroughly in the user\'s language without omitting key details.')
 
       const out = await runSingleSubagent({
@@ -249,13 +300,19 @@ async function executeLocalOrchestration({
         signal,
         jobTimeoutMs,
         idleTimeoutMs,
+        runWithStreamSlot,
+        getHistoryRecap,
+        onFollowupRecovered,
         onStatus: onAgent,
         onProgress,
       })
+      const filteredStage = filterEditableChanges(out.changes, editableSlotNames, readonlySlotNames)
+      out.changes = filteredStage.kept
+      out.ignoredReadonly = filteredStage.ignoredReadonly
       results.push(out)
       priorOutputs.push({ role: spec.role, effort: spec.effort, content: out.reply.content })
 
-      // Propagate proposed file changes forward into the next pipeline stage
+      // Propagate proposed editable file changes forward into the next pipeline stage
       if (out.changes.length > 0) {
         const map = new Map(currentFiles.map(f => [f.name, f.content]))
         for (const ch of out.changes) map.set(ch.name, ch.content)
@@ -263,17 +320,21 @@ async function executeLocalOrchestration({
       }
     }
   } else {
-    // parallel fan-out
+    // parallel fan-out (throttled via runWithStreamSlot semaphore)
     const desc = subagents.map(s => `${s.role}(${s.effort})`).join('、')
-    onProgress?.(`本地并行调度：同时派发 ${subagents.length} 个子代理 [${desc}]`)
+    onProgress?.(`本地并行调度：派发 ${subagents.length} 个子代理 [${desc}]`)
 
     const settled = await Promise.all(subagents.map((spec, idx) => {
-      const prompt = [
+      const promptParts = [
         `You are an independent specialist subagent. Role: ${spec.role}.`,
         `Overall user request: ${overallPrompt}`,
         `Your dedicated task: ${spec.prompt}`,
-        'Provide your complete, evidence-backed analysis directly in the user\'s language.',
-      ].join('\n').slice(0, 32000)
+      ]
+      if (spec.mode === 'workspace_write' && scopeNotice) {
+        promptParts.push(scopeNotice)
+      }
+      promptParts.push('Provide your complete, evidence-backed analysis directly in the user\'s language.')
+      const prompt = promptParts.join('\n').slice(0, 32000)
 
       return runSingleSubagent({
         bridgeClient,
@@ -285,18 +346,30 @@ async function executeLocalOrchestration({
         signal,
         jobTimeoutMs,
         idleTimeoutMs,
+        runWithStreamSlot,
+        getHistoryRecap,
+        onFollowupRecovered,
         onStatus: onAgent,
         onProgress,
       })
     }))
+    for (const out of settled) {
+      const filtered = filterEditableChanges(out.changes, editableSlotNames, readonlySlotNames)
+      out.changes = filtered.kept
+      out.ignoredReadonly = filtered.ignoredReadonly
+    }
     results.push(...settled)
   }
 
   // Merge file changes (last writer wins per filename)
   const mergedChangeMap = new Map()
+  const ignoredReadonlySet = new Set()
   for (const r of results) {
     for (const ch of r.changes) {
       mergedChangeMap.set(ch.name, ch.content)
+    }
+    for (const ig of (r.ignoredReadonly || [])) {
+      ignoredReadonlySet.add(ig)
     }
   }
   const mergedChanges = [...mergedChangeMap.entries()].map(([name, content]) => ({ name, content }))
@@ -320,14 +393,15 @@ async function executeLocalOrchestration({
     ].join('\n').slice(0, 32000)
 
     try {
-      const synthRaw = await bridgeClient.delegateStream({
+      const invokeSynth = fn => (runWithStreamSlot ? runWithStreamSlot(fn, signal) : fn())
+      const synthRaw = await invokeSynth(() => bridgeClient.delegateStream({
         prompt: synthPrompt,
         count: 1,
         model,
         effort: synthesisEffort,
         mode: 'readonly',
         files: [],
-      }, { signal, jobTimeoutMs, idleTimeoutMs })
+      }, { signal, jobTimeoutMs, idleTimeoutMs }))
       consolidatedSummary = synthRaw.summary || ''
       if (synthRaw.followup) latestFollowup = synthRaw.followup
     } catch {
@@ -349,6 +423,7 @@ async function executeLocalOrchestration({
     consolidated_summary: consolidatedSummary,
     subagent_replies: subagentReplies,
     changes: mergedChanges,
+    ignored_readonly_changes: ignoredReadonlySet.size ? [...ignoredReadonlySet] : undefined,
     diffs,
     followup: latestFollowup,
     agents,
@@ -364,4 +439,6 @@ module.exports = {
   normalizeSubagents,
   shouldUseLocalOrchestrator,
   executeLocalOrchestration,
+  buildWriteScopeNotice,
+  filterEditableChanges,
 }

@@ -19,6 +19,8 @@ const {
   normalizeSubagents,
   shouldUseLocalOrchestrator,
   executeLocalOrchestration,
+  buildWriteScopeNotice,
+  filterEditableChanges,
 } = require('./orchestrator')
 const {
   packWorkspaceContext,
@@ -36,6 +38,63 @@ class JobRunner extends EventEmitter {
     this.settingsStore = settingsStore
     this.presetsFile = presetsFile
     this.activeControllers = new Map()
+    this.preparingCount = 0
+    this.activeUpstreamStreams = 0
+    this.upstreamQueue = []
+  }
+
+  _maxUpstreamStreams(maxConcurrency = 2) {
+    return Math.max(2, Math.min(4, Number(maxConcurrency || 2) * 2))
+  }
+
+  _drainUpstreamQueue() {
+    const maxStreams = this._maxUpstreamStreams(this.settingsStore.get().max_concurrency)
+    while (this.activeUpstreamStreams < maxStreams && this.upstreamQueue.length > 0) {
+      const next = this.upstreamQueue.shift()
+      if (next.aborted) continue
+      next.cleanup()
+      this.activeUpstreamStreams++
+      next.resolve()
+    }
+  }
+
+  async _runWithUpstreamSlot(fn, signal) {
+    if (signal?.aborted) {
+      const err = new Error('Job cancelled')
+      err.code = 'ABORT_ERR'
+      throw err
+    }
+    const maxStreams = this._maxUpstreamStreams(this.settingsStore.get().max_concurrency)
+    if (this.activeUpstreamStreams < maxStreams) {
+      this.activeUpstreamStreams++
+    } else {
+      await new Promise((resolve, reject) => {
+        const entry = {
+          aborted: false,
+          resolve,
+          cleanup: () => {
+            if (signal) signal.removeEventListener('abort', onAbort)
+          },
+        }
+        const onAbort = () => {
+          entry.aborted = true
+          const idx = this.upstreamQueue.indexOf(entry)
+          if (idx !== -1) this.upstreamQueue.splice(idx, 1)
+          const err = new Error('Job cancelled')
+          err.code = 'ABORT_ERR'
+          reject(err)
+        }
+        if (signal) signal.addEventListener('abort', onAbort, { once: true })
+        this.upstreamQueue.push(entry)
+      })
+    }
+
+    try {
+      return await fn()
+    } finally {
+      this.activeUpstreamStreams = Math.max(0, this.activeUpstreamStreams - 1)
+      this._drainUpstreamQueue()
+    }
   }
 
   async _validateAndNormalizeInput(rawArgs = {}, { source = 'mcp' } = {}) {
@@ -71,6 +130,7 @@ class JobRunner extends EventEmitter {
     })
 
     const files = packed.files
+    const hasEditableFiles = packed.editableSlotNames.length > 0
     if (files.length > 20) {
       throw new Error('files cannot exceed 20 items')
     }
@@ -92,23 +152,23 @@ class JobRunner extends EventEmitter {
       throw new Error('count must be an integer between 1 and 4')
     }
 
-    // Mode: panel default is workspace_write (Diff) — safe fallback to readonly when no files are attached
+    // Mode: panel default is workspace_write (Diff) — safe fallback to readonly when no editable files are attached
     let mode
     if (usePanelOverride && settings.default_mode !== 'auto') {
-      mode = settings.default_mode === 'workspace_write' && files.length === 0
+      mode = settings.default_mode === 'workspace_write' && !hasEditableFiles
         ? 'readonly'
         : settings.default_mode
     } else if (settings.default_mode === 'auto') {
-      mode = inferTaskMode(prompt, files, rawArgs.mode)
+      mode = hasEditableFiles ? inferTaskMode(prompt, files, rawArgs.mode) : 'readonly'
     } else {
       const candidate = rawArgs.mode !== undefined ? rawArgs.mode : settings.default_mode
-      mode = candidate === 'workspace_write' && files.length === 0 ? 'readonly' : candidate
+      mode = candidate === 'workspace_write' && !hasEditableFiles ? 'readonly' : candidate
     }
     if (!VALID_MODES.includes(mode)) {
       throw new Error(`mode must be one of: ${VALID_MODES.join(', ')}`)
     }
-    if (mode === 'workspace_write' && files.length === 0) {
-      throw new Error('workspace_write mode requires at least one file snapshot')
+    if (mode === 'workspace_write' && !hasEditableFiles) {
+      throw new Error('workspace_write mode requires at least one editable file snapshot')
     }
 
     const model = usePanelOverride
@@ -147,7 +207,15 @@ class JobRunner extends EventEmitter {
         matchedSessionReason = 'advanced_chain'
       }
     } else if (!forceNewSession && settings.auto_match_session) {
-      const matched = findMatchingConversation({ prompt, files, model, session, jobs: allJobs })
+      const matched = findMatchingConversation({
+        prompt,
+        files,
+        sourcePaths: packed.sourcePaths,
+        workspaceRoot: packed.workspaceRoot,
+        model,
+        session,
+        jobs: allJobs,
+      })
       if (matched) {
         followup = matched.followup
         matchedSessionReason = matched.reason
@@ -171,7 +239,7 @@ class JobRunner extends EventEmitter {
           model,
           defaultMode: mode,
           hasFiles: files.length > 0,
-          hasEditableFiles: editablePaths.length > 0,
+          hasEditableFiles,
           hasMedia: mediaPaths.length > 0,
           presetsFile: this.presetsFile,
         })
@@ -191,7 +259,7 @@ class JobRunner extends EventEmitter {
       maxEffort: settings.max_effort,
       defaultModel: model,
       defaultMode: mode,
-      hasFiles: files.length > 0,
+      hasFiles: hasEditableFiles,
     })
 
     const orchDecision = shouldUseLocalOrchestrator({
@@ -255,6 +323,9 @@ class JobRunner extends EventEmitter {
       matchedSessionReason,
       workspaceRoot: packed.workspaceRoot,
       localFileMap: packed.localFileMap,
+      editableSlotNames: packed.editableSlotNames,
+      readonlySlotNames: packed.readonlySlotNames,
+      sourcePaths: packed.sourcePaths,
       packingReport: packed.packingReport,
       files,
       followup,
@@ -265,57 +336,78 @@ class JobRunner extends EventEmitter {
   }
 
   async submit(rawArgs, { source = 'mcp' } = {}) {
-    const norm = await this._validateAndNormalizeInput(rawArgs, { source })
-    const runningCount = this.jobStore.countRunning()
-    if (runningCount >= norm.settings.max_concurrency) {
+    // Pre-reserve concurrency slot BEFORE async packing / ffmpeg probes (prevents TOCTOU race)
+    const preSettings = this.settingsStore.get()
+    const inFlightBefore = this.jobStore.countRunning() + this.preparingCount
+    if (inFlightBefore >= preSettings.max_concurrency) {
       const ids = this.jobStore.getRunningIds()
       const err = new Error(
-        `Concurrency limit reached (${runningCount}/${norm.settings.max_concurrency} running). Active jobs: ${ids.join(', ')}. Wait or call dot_cancel first.`
+        `Concurrency limit reached (${inFlightBefore}/${preSettings.max_concurrency} running). Active jobs: ${ids.join(', ')}. Wait or call dot_cancel first.`
       )
       err.code = 'CONCURRENCY_LIMIT'
       err.activeJobIds = ids
       throw err
     }
 
-    const id = randomUUID()
-    const now = new Date().toISOString()
-    const job = this.jobStore.create({
-      id,
-      source,
-      status: 'running',
-      createdAt: now,
-      startedAt: now,
-      lastEventAt: now,
-      promptHead: norm.prompt.slice(0, 140),
-      prompt: norm.prompt,
-      args: {
-        count: norm.count,
-        model: norm.model,
-        effort: norm.subagents && norm.useLocalOrchestrator
-          ? [...new Set(norm.subagents.map(s => s.effort))].join('/')
-          : norm.appliedEffort,
-        requestedEffort: norm.requestedEffort,
-        effortClamped: norm.effortClamped,
-        panelOverridden: norm.panelOverridden,
-        presetApplied: norm.presetApplied,
-        strategy: norm.strategy,
-        subagentsMeta: norm.subagents ? norm.subagents.map(s => ({ role: s.role, effort: s.effort, mode: s.mode })) : null,
-        mode: norm.mode,
-        session: norm.session,
-        matchedSessionReason: norm.matchedSessionReason,
-        followup: norm.followup || null,
-        include_full_content: norm.includeFullContent,
-        files: norm.files,
-      },
-      workspaceRoot: norm.workspaceRoot,
-      localFileMap: norm.localFileMap,
-      packingReport: norm.packingReport,
-      applied: null,
-      progress: [],
-      agents: [],
-      result: null,
-      error: null,
-    })
+    this.preparingCount++
+    let norm
+    let job
+    try {
+      norm = await this._validateAndNormalizeInput(rawArgs, { source })
+      const runningCount = this.jobStore.countRunning()
+      if (runningCount >= norm.settings.max_concurrency) {
+        const ids = this.jobStore.getRunningIds()
+        const err = new Error(
+          `Concurrency limit reached (${runningCount}/${norm.settings.max_concurrency} running). Active jobs: ${ids.join(', ')}. Wait or call dot_cancel first.`
+        )
+        err.code = 'CONCURRENCY_LIMIT'
+        err.activeJobIds = ids
+        throw err
+      }
+
+      const id = randomUUID()
+      const now = new Date().toISOString()
+      job = this.jobStore.create({
+        id,
+        source,
+        status: 'running',
+        createdAt: now,
+        startedAt: now,
+        lastEventAt: now,
+        promptHead: norm.prompt.slice(0, 140),
+        prompt: norm.prompt,
+        args: {
+          count: norm.count,
+          model: norm.model,
+          effort: norm.subagents && norm.useLocalOrchestrator
+            ? [...new Set(norm.subagents.map(s => s.effort))].join('/')
+            : norm.appliedEffort,
+          requestedEffort: norm.requestedEffort,
+          effortClamped: norm.effortClamped,
+          panelOverridden: norm.panelOverridden,
+          presetApplied: norm.presetApplied,
+          strategy: norm.strategy,
+          subagentsMeta: norm.subagents ? norm.subagents.map(s => ({ role: s.role, effort: s.effort, mode: s.mode })) : null,
+          mode: norm.mode,
+          session: norm.session,
+          matchedSessionReason: norm.matchedSessionReason,
+          followup: norm.followup || null,
+          include_full_content: norm.includeFullContent,
+          sourcePaths: norm.sourcePaths,
+          files: norm.files,
+        },
+        workspaceRoot: norm.workspaceRoot,
+        localFileMap: norm.localFileMap,
+        packingReport: norm.packingReport,
+        applied: null,
+        progress: [],
+        agents: [],
+        result: null,
+        error: null,
+      })
+    } finally {
+      this.preparingCount = Math.max(0, this.preparingCount - 1)
+    }
 
     this._emit('job_created', this.formatJob(job))
     this._execute(job.id, norm).catch(() => {})
@@ -337,6 +429,8 @@ class JobRunner extends EventEmitter {
           overallPrompt: norm.prompt,
           subagents: norm.subagents,
           files: norm.files,
+          editableSlotNames: norm.editableSlotNames,
+          readonlySlotNames: norm.readonlySlotNames,
           followup: norm.followup,
           synthesize: norm.synthesize,
           synthesisEffort: norm.synthesisEffort,
@@ -344,13 +438,22 @@ class JobRunner extends EventEmitter {
           signal: controller.signal,
           jobTimeoutMs: norm.settings.job_timeout_ms,
           idleTimeoutMs: norm.settings.idle_timeout_ms,
+          runWithStreamSlot: (fn, sig) => this._runWithUpstreamSlot(fn, sig),
+          getHistoryRecap: fu => buildLocalHistoryRecap(fu, Object.values(this.jobStore.jobs || {})),
+          onFollowupRecovered: hadRecap => {
+            const job = this.jobStore.get(jobId)
+            if (job && job.args) {
+              job.args.matchedSessionReason = hadRecap ? 'recovered_local_recap' : 'fresh_after_expired_followup'
+              this.jobStore.scheduleSave()
+            }
+          },
           onAgent: agent => {
             const job = this.jobStore.get(jobId)
             if (!job || job.status !== 'running') return
             job.lastEventAt = new Date().toISOString()
             agentMap.set(agent.id, agent)
             job.agents = [...agentMap.values()]
-            this.jobStore.save()
+            this.jobStore.scheduleSave()
             this._emit('job_agent', { job_id: jobId, agent, agents: job.agents })
           },
           onProgress: text => {
@@ -359,7 +462,7 @@ class JobRunner extends EventEmitter {
             const ts = new Date().toISOString()
             job.lastEventAt = ts
             job.progress = [...(job.progress || []), { ts, text }].slice(-40)
-            this.jobStore.save()
+            this.jobStore.scheduleSave()
             this._emit('job_progress', { job_id: jobId, ts, text })
           },
         })
@@ -397,7 +500,13 @@ class JobRunner extends EventEmitter {
     }
 
     // Branch B: Standard single-session cloud delegation
-    const bridgePrompt = decoratePromptForSubagentReplies(norm.prompt, {
+    const scopeNotice = norm.mode === 'workspace_write'
+      ? buildWriteScopeNotice(norm.editableSlotNames, norm.readonlySlotNames)
+      : ''
+    const scopedPrompt = scopeNotice
+      ? `${norm.prompt}\n${scopeNotice}`.slice(0, 32000)
+      : norm.prompt
+    const bridgePrompt = decoratePromptForSubagentReplies(scopedPrompt, {
       enabled: norm.structuredReplies,
       count: norm.count,
     })
@@ -424,7 +533,7 @@ class JobRunner extends EventEmitter {
 
         if (ev.type === 'progress' && ev.text) {
           job.progress = [...(job.progress || []), { ts, text: ev.text }].slice(-30)
-          this.jobStore.save()
+          this.jobStore.scheduleSave()
           this._emit('job_progress', { job_id: jobId, ts, text: ev.text })
         } else if (ev.type === 'agent' && ev.agent) {
           const a = ev.agent
@@ -445,7 +554,7 @@ class JobRunner extends EventEmitter {
           }
           agentMap.set(key, merged)
           job.agents = [...agentMap.values()]
-          this.jobStore.save()
+          this.jobStore.scheduleSave()
           this._emit('job_agent', { job_id: jobId, agent: merged, agents: job.agents })
         }
       },
@@ -454,7 +563,10 @@ class JobRunner extends EventEmitter {
     try {
       let rawResult
       try {
-        rawResult = await this.bridgeClient.delegateStream(bridgePayload, streamOpts)
+        rawResult = await this._runWithUpstreamSlot(
+          () => this.bridgeClient.delegateStream(bridgePayload, streamOpts),
+          controller.signal,
+        )
       } catch (firstErr) {
         // Seamless recovery when upstream bridge rejects an expired/consumed followup chain
         if (bridgePayload.followup && /上次任务不可用/.test(firstErr?.message || '')) {
@@ -467,9 +579,12 @@ class JobRunner extends EventEmitter {
           const job = this.jobStore.get(jobId)
           if (job) {
             job.args.matchedSessionReason = recap ? 'recovered_local_recap' : 'fresh_after_expired_followup'
-            this.jobStore.save()
+            this.jobStore.scheduleSave()
           }
-          rawResult = await this.bridgeClient.delegateStream(retryPayload, streamOpts)
+          rawResult = await this._runWithUpstreamSlot(
+            () => this.bridgeClient.delegateStream(retryPayload, streamOpts),
+            controller.signal,
+          )
         } else {
           throw firstErr
         }
@@ -492,8 +607,11 @@ class JobRunner extends EventEmitter {
           })
         : [...agentMap.values()]
 
+      const filteredChanges = norm.mode === 'workspace_write'
+        ? filterEditableChanges(rawResult.changes || [], norm.editableSlotNames, norm.readonlySlotNames)
+        : { kept: [], ignoredReadonly: [] }
       const diffs = norm.mode === 'workspace_write'
-        ? buildDiffsForChanges(norm.files, rawResult.changes || [])
+        ? buildDiffsForChanges(norm.files, filteredChanges.kept)
         : []
 
       const parsedReplies = parseSubagentReplies(rawResult.summary || '', finalAgents)
@@ -502,7 +620,8 @@ class JobRunner extends EventEmitter {
         summary: rawResult.summary || '',
         consolidated_summary: parsedReplies.consolidated_summary,
         subagent_replies: parsedReplies.subagent_replies,
-        changes: rawResult.changes || [],
+        changes: filteredChanges.kept,
+        ignored_readonly_changes: filteredChanges.ignoredReadonly.length ? filteredChanges.ignoredReadonly : undefined,
         diffs,
         followup: rawResult.followup || null,
         agents: finalAgents,
@@ -688,6 +807,7 @@ class JobRunner extends EventEmitter {
     }
     this.activeControllers.clear()
     this.jobStore.markAllRunningInterrupted(reason)
+    this.jobStore.flushSave?.()
   }
 
   formatJob(job, { includeFullContent } = {}) {
@@ -707,15 +827,33 @@ class JobRunner extends EventEmitter {
       : (job.args?.include_full_content !== false)
 
     let resultOut = job.result || null
-    if (resultOut && !showFull && Array.isArray(resultOut.changes) && resultOut.changes.length > 0) {
-      resultOut = {
-        ...resultOut,
-        changes: resultOut.changes.map(c => ({
-          name: c.name,
-          rel_path: job.localFileMap?.[c.name]?.relPath || c.name,
-          bytes: Buffer.byteLength(c.content || ''),
-        })),
+    const hasStoredChanges = Boolean(
+      (Array.isArray(job.result?.changes) && job.result.changes.length > 0) ||
+      (Array.isArray(job.result?.changesMeta) && job.result.changesMeta.length > 0)
+    )
+    if (!showFull && resultOut) {
+      if (Array.isArray(resultOut.changesMeta) && resultOut.changesMeta.length > 0 && !Array.isArray(resultOut.changes)) {
+        resultOut = {
+          ...resultOut,
+          changes: resultOut.changesMeta.map(c => ({
+            name: c.name,
+            rel_path: job.localFileMap?.[c.name]?.relPath || c.name,
+            bytes: c.bytes,
+          })),
+        }
+      } else if (Array.isArray(resultOut.changes) && resultOut.changes.length > 0) {
+        resultOut = {
+          ...resultOut,
+          changes: resultOut.changes.map(c => ({
+            name: c.name,
+            rel_path: job.localFileMap?.[c.name]?.relPath || c.name,
+            bytes: Buffer.byteLength(c.content || ''),
+          })),
+        }
       }
+    } else if (showFull && resultOut && resultOut.hasExternalChanges && !Array.isArray(resultOut.changes)) {
+      const hydrated = this.jobStore.get(job.id)
+      resultOut = hydrated?.result || resultOut
     }
 
     return {
@@ -744,7 +882,7 @@ class JobRunner extends EventEmitter {
       workspace_root: job.workspaceRoot || null,
       packing_report: job.packingReport || null,
       applied: job.applied || null,
-      can_apply: Boolean(job.status === 'done' && job.workspaceRoot && job.localFileMap && (job.result?.changes || []).length > 0),
+      can_apply: Boolean(job.status === 'done' && job.workspaceRoot && job.localFileMap && hasStoredChanges),
       files: job.args?.filesMeta || [],
       progress: job.progress || [],
       agents,

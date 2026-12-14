@@ -27,8 +27,17 @@ if command -v launchctl >/dev/null 2>&1; then
 fi
 
 if command -v tailscale >/dev/null 2>&1; then
-  echo "--- tailscale funnel ---"
-  tailscale funnel status 2>&1 | head -8 || true
+  echo "--- public tunnel exposure check ---"
+  TS_OUT="$(tailscale funnel status 2>&1 | head -8 || true)"
+  if echo "$TS_OUT" | grep -q "${MCP_PORT}\|${UI_PORT}"; then
+    echo "[WARNING] Tailscale Funnel is exposing local Dot-Stack port! Run: tailscale funnel reset"
+    echo "$TS_OUT"
+  else
+    echo "tailscale_funnel=off"
+  fi
+fi
+if pgrep -fl "cloudflared.*(${MCP_PORT}|${UI_PORT})" >/dev/null 2>&1; then
+  echo "[WARNING] cloudflared tunnel is exposing local Dot-Stack port!"
 fi
 
 if [[ -f "$STATE_FILE" ]]; then

@@ -14,6 +14,51 @@ const MIME_TYPES = {
   '.json': 'application/json; charset=utf-8',
 }
 
+const LOOPBACK_HOST_NAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i
+
+function extractHostname(hostHeader) {
+  const raw = String(hostHeader || '').trim().toLowerCase()
+  if (!raw) return ''
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']')
+    return end !== -1 ? raw.slice(0, end + 1) : raw
+  }
+  return raw.split(':')[0]
+}
+
+function verifyLoopbackRequest(req, { allowNonLoopback = false, requireJsonContentType = false } = {}) {
+  if (!allowNonLoopback) {
+    const hostName = extractHostname(req.headers?.host)
+    if (!hostName || !LOOPBACK_HOST_NAMES.has(hostName)) {
+      return { ok: false, status: 403, error: 'Forbidden Host header (DNS rebinding guard)' }
+    }
+  }
+
+  const secFetchSite = String(req.headers?.['sec-fetch-site'] || '').toLowerCase()
+  if (secFetchSite === 'cross-site') {
+    return { ok: false, status: 403, error: 'Cross-site browser requests are forbidden' }
+  }
+
+  let loopbackOrigin = null
+  if (req.headers?.origin !== undefined) {
+    const origin = String(req.headers.origin).trim()
+    if (!LOOPBACK_ORIGIN_RE.test(origin)) {
+      return { ok: false, status: 403, error: 'Cross-origin browser requests are forbidden' }
+    }
+    loopbackOrigin = origin
+  }
+
+  if (requireJsonContentType) {
+    const ct = String(req.headers?.['content-type'] || '').toLowerCase()
+    if (!ct.includes('application/json')) {
+      return { ok: false, status: 415, error: 'Content-Type must be application/json' }
+    }
+  }
+
+  return { ok: true, loopbackOrigin }
+}
+
 function readBodyWithLimit(req, maxBytes) {
   return new Promise((resolve, reject) => {
     const cl = Number(req.headers['content-length'])
@@ -104,7 +149,20 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
   }, 20000)
   heartbeat.unref()
 
+  const allowNonLoopback = process.env.DOT_ALLOW_NON_LOOPBACK === 'true'
+
   const server = http.createServer(async (req, res) => {
+    const isMutatingWithJson =
+      ((req.method === 'PATCH' || req.method === 'POST') && (req.url || '').startsWith('/api/settings')) ||
+      (req.method === 'POST' && ((req.url || '') === '/api/jobs' || /\/apply(?:\?|$)/.test(req.url || '')))
+    const guard = verifyLoopbackRequest(req, {
+      allowNonLoopback,
+      requireJsonContentType: isMutatingWithJson,
+    })
+    if (!guard.ok) {
+      return sendJson(res, guard.status, { error: guard.error })
+    }
+
     const url = new URL(req.url || '/', 'http://127.0.0.1')
     const pathname = url.pathname
 
@@ -252,4 +310,4 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
   return server
 }
 
-module.exports = { createUiServer, readBodyWithLimit }
+module.exports = { createUiServer, readBodyWithLimit, verifyLoopbackRequest }

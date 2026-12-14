@@ -1,6 +1,7 @@
 'use strict'
 
 const fs = require('node:fs')
+const path = require('node:path')
 const { atomicWriteJson } = require('./config')
 
 function stripLargeFileContents(args) {
@@ -19,10 +20,75 @@ function stripLargeFileContents(args) {
 class JobStore {
   constructor(filePath, { maxJobs = 50, ttlHours = 72 } = {}) {
     this.filePath = filePath
+    this.changesDir = path.join(path.dirname(filePath), 'job-changes')
     this.maxJobs = maxJobs
     this.ttlHours = ttlHours
     this.jobs = {}
+    this.changesCache = new Map()
+    this._saveTimer = null
     this._loadAndRecover()
+  }
+
+  _cacheChanges(id, changes) {
+    this.changesCache.delete(id)
+    this.changesCache.set(id, changes)
+    if (this.changesCache.size > 8) {
+      const oldest = this.changesCache.keys().next().value
+      this.changesCache.delete(oldest)
+    }
+  }
+
+  _offloadResultChanges(id, result) {
+    if (!result || typeof result !== 'object') return result
+    if (!Array.isArray(result.changes) || result.changes.length === 0) return result
+    if (!result.changes.some(c => typeof c?.content === 'string')) return result
+
+    const changesFile = path.join(this.changesDir, `${id}.json`)
+    atomicWriteJson(changesFile, result.changes)
+    this._cacheChanges(id, result.changes)
+    const { changes, ...rest } = result
+    return {
+      ...rest,
+      hasExternalChanges: true,
+      changesMeta: changes.map(c => ({
+        name: String(c?.name || ''),
+        bytes: typeof c?.content === 'string' ? Buffer.byteLength(c.content) : 0,
+      })),
+    }
+  }
+
+  _readOffloadedChanges(id) {
+    if (this.changesCache.has(id)) return this.changesCache.get(id)
+    try {
+      const raw = fs.readFileSync(path.join(this.changesDir, `${id}.json`), 'utf8')
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        this._cacheChanges(id, parsed)
+        return parsed
+      }
+    } catch {}
+    return []
+  }
+
+  _deleteOffloadedChanges(id) {
+    this.changesCache.delete(id)
+    try {
+      fs.unlinkSync(path.join(this.changesDir, `${id}.json`))
+    } catch {}
+  }
+
+  _hydrateJob(job) {
+    if (!job) return null
+    if (job.result?.hasExternalChanges && !Array.isArray(job.result.changes)) {
+      return {
+        ...job,
+        result: {
+          ...job.result,
+          changes: this._readOffloadedChanges(job.id),
+        },
+      }
+    }
+    return job
   }
 
   _loadAndRecover() {
@@ -57,6 +123,10 @@ class JobStore {
         job.args = stripLargeFileContents(job.args)
         dirty = true
       }
+      if (job.result && Array.isArray(job.result.changes) && job.result.changes.some(c => typeof c?.content === 'string')) {
+        job.result = this._offloadResultChanges(id, job.result)
+        dirty = true
+      }
     }
 
     this.jobs = loaded
@@ -77,6 +147,7 @@ class JobStore {
       const ts = Date.parse(job.finishedAt || job.createdAt || '') || 0
       if (ts > 0 && now - ts > ttlMs) {
         delete this.jobs[job.id]
+        this._deleteOffloadedChanges(job.id)
         changed = true
       }
     }
@@ -91,6 +162,7 @@ class JobStore {
         if (removed >= toRemove) break
         if (job.status === 'running') continue
         delete this.jobs[job.id]
+        this._deleteOffloadedChanges(job.id)
         removed++
         changed = true
       }
@@ -102,24 +174,28 @@ class JobStore {
     const stored = {
       ...job,
       args: stripLargeFileContents(job.args),
+      result: this._offloadResultChanges(job.id, job.result),
     }
     this.jobs[stored.id] = stored
     this._prune()
     this.save()
-    return stored
+    return this._hydrateJob(this.jobs[stored.id] || null)
   }
 
   get(id) {
-    return this.jobs[id] || null
+    return this._hydrateJob(this.jobs[id] || null)
   }
 
   update(id, patch) {
     const existing = this.jobs[id]
     if (!existing) return null
-    Object.assign(existing, patch)
+    const nextPatch = patch && patch.result
+      ? { ...patch, result: this._offloadResultChanges(id, patch.result) }
+      : patch
+    Object.assign(existing, nextPatch)
     this._prune()
     this.save()
-    return existing
+    return this._hydrateJob(existing)
   }
 
   list(limit = 30) {
@@ -154,7 +230,28 @@ class JobStore {
     if (changed) this.save()
   }
 
+  scheduleSave(delayMs = 80) {
+    if (this._saveTimer) return
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null
+      atomicWriteJson(this.filePath, this.jobs)
+    }, delayMs)
+    this._saveTimer.unref?.()
+  }
+
+  flushSave() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer)
+      this._saveTimer = null
+      atomicWriteJson(this.filePath, this.jobs)
+    }
+  }
+
   save() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer)
+      this._saveTimer = null
+    }
     atomicWriteJson(this.filePath, this.jobs)
   }
 }

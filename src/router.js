@@ -6,6 +6,29 @@ const EDIT_INTENT_RE = /(修改|改动|改一下|修复|修一下|重构|重写|
 const REVIEW_INTENT_RE = /(审查|评估|评价|检查|看看|还有问题吗|分析|对比|总结|review|audit|evaluate|check|analyze|inspect|compare|summarize)/i
 const CONTINUE_CUE_RE = /(继续|接着|上次|刚才|前面|之前|目前还有|还有问题吗|再看|追问|顺着|沿用|follow\s*-?\s*up|previous|earlier|continue|still\s+any|again)/i
 const GENERIC_FILES = new Set(['readme.md', 'package.json', 'index.js', 'index.ts', 'main.py', 'app.js', 'notes.txt'])
+const SYNTHETIC_FILE_RE = /^(git_diff(?:_\d+)?\.patch|repo_map(?:_\d+)?\.txt|context_bundle(?:_\d+)?\.txt|media_metrics(?:_\d+)?\.txt|command_output_\d+\.log)$/i
+
+function extractFileFingerprint({ files = [], sourcePaths = [] } = {}) {
+  const out = new Set()
+  if (Array.isArray(sourcePaths) && sourcePaths.length > 0) {
+    for (const p of sourcePaths) {
+      const norm = String(p || '').replace(/\\/g, '/').trim().toLowerCase()
+      if (norm && !SYNTHETIC_FILE_RE.test(norm)) out.add(norm)
+    }
+  }
+  if (out.size === 0 && Array.isArray(files)) {
+    for (const f of files) {
+      const name = String(f?.name || '').trim().toLowerCase()
+      if (name && !SYNTHETIC_FILE_RE.test(name)) out.add(name)
+    }
+  }
+  return out
+}
+
+function isGenericPath(pathOrName) {
+  const base = String(pathOrName || '').split('/').pop()
+  return GENERIC_FILES.has(base)
+}
 
 function inferSubagentCount(prompt, callerCount) {
   const text = String(prompt || '')
@@ -82,15 +105,18 @@ function jaccardSimilarity(setA, setB) {
   return union === 0 ? 0 : inter / union
 }
 
-function findMatchingConversation({ prompt, files = [], model, session, jobs = [] }) {
+function findMatchingConversation({ prompt, files = [], sourcePaths = [], workspaceRoot = null, model, session, jobs = [] }) {
   const now = Date.now()
   const maxAgeMs = 24 * 3600 * 1000
+  const normRoot = workspaceRoot ? String(workspaceRoot).trim() : null
   const candidates = jobs
     .filter(j => {
       if (!j || j.status !== 'done') return false
       const fu = j.result?.followup
       if (!fu || !String(fu).startsWith('dot_')) return false
       if (model && j.args?.model && j.args.model !== model) return false
+      // Strict cross-project guard: two distinct workspace roots never share an implicit or named session
+      if (normRoot && j.workspaceRoot && String(j.workspaceRoot).trim() !== normRoot) return false
       const ts = Date.parse(j.finishedAt || j.createdAt || '') || 0
       return ts > 0 && (now - ts) <= maxAgeMs
     })
@@ -107,24 +133,27 @@ function findMatchingConversation({ prompt, files = [], model, session, jobs = [
     }
   }
 
-  // 2) Attached files fingerprint overlap (strongest signal for coding/project threads)
-  const curFiles = new Set(files.map(f => String(f?.name || '').toLowerCase()).filter(Boolean))
+  // 2) Attached files fingerprint overlap (ignores synthetic packer artifacts; preserves bundled readonly paths)
+  const curFiles = extractFileFingerprint({ files, sourcePaths })
   if (curFiles.size > 0) {
     let best = null
     let bestScore = 0
     for (const j of candidates) {
-      const prevFiles = new Set((j.args?.filesMeta || []).map(f => String(f?.name || '').toLowerCase()).filter(Boolean))
+      const prevFiles = extractFileFingerprint({
+        files: j.args?.filesMeta || [],
+        sourcePaths: j.args?.sourcePaths || [],
+      })
       if (prevFiles.size === 0) continue
       let shared = 0
       let sharedSpecific = 0
       for (const name of curFiles) {
         if (prevFiles.has(name)) {
           shared++
-          if (!GENERIC_FILES.has(name)) sharedSpecific++
+          if (!isGenericPath(name)) sharedSpecific++
         }
       }
       const jaccard = jaccardSimilarity(curFiles, prevFiles)
-      if ((sharedSpecific >= 1 && jaccard >= 0.35) || shared >= 2 || jaccard >= 0.5) {
+      if ((sharedSpecific >= 1 && jaccard >= 0.35) || (sharedSpecific >= 2) || (shared >= 2 && jaccard >= 0.5)) {
         if (jaccard > bestScore) {
           bestScore = jaccard
           best = { followup: j.result.followup, job: j, reason: `files(${shared}/${curFiles.size})` }

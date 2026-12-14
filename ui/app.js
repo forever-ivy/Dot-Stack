@@ -568,14 +568,51 @@ function connectSse() {
   const es = new EventSource('/api/events')
   state.sse = es
 
-  const refreshIfSelected = async jobId => {
-    await loadJobs()
-    if (state.selectedJobId && (!jobId || state.selectedJobId === jobId)) {
-      const res = await api(`/api/jobs/${encodeURIComponent(state.selectedJobId)}`).catch(() => null)
-      if (res?.job) {
-        state.selectedJob = res.job
-        renderInspector()
+  let refreshTimer = null
+  let refreshInFlight = false
+  let pendingRefresh = false
+  let pendingSelectedRefresh = false
+  let selectReqSeq = 0
+
+  const runCoalescedRefresh = async () => {
+    if (refreshInFlight) return
+    refreshInFlight = true
+    try {
+      while (pendingRefresh) {
+        const needDetail = pendingSelectedRefresh
+        pendingRefresh = false
+        pendingSelectedRefresh = false
+        await loadJobs().catch(() => {})
+        if (needDetail && state.selectedJobId) {
+          const targetId = state.selectedJobId
+          const seq = ++selectReqSeq
+          const res = await api(`/api/jobs/${encodeURIComponent(targetId)}`).catch(() => null)
+          if (res?.job && state.selectedJobId === targetId && seq === selectReqSeq) {
+            state.selectedJob = res.job
+            renderInspector()
+          }
+        }
       }
+    } finally {
+      refreshInFlight = false
+    }
+  }
+
+  const scheduleRefresh = (jobId, { immediate = false } = {}) => {
+    pendingRefresh = true
+    if (!jobId || state.selectedJobId === jobId) {
+      pendingSelectedRefresh = true
+    }
+    if (immediate) {
+      if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null }
+      runCoalescedRefresh()
+      return
+    }
+    if (!refreshTimer) {
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null
+        runCoalescedRefresh()
+      }, 120)
     }
   }
 
@@ -589,16 +626,23 @@ function connectSse() {
 
   es.addEventListener('job_created', async e => {
     const data = JSON.parse(e.data)
-    await loadJobs()
+    await loadJobs().catch(() => {})
     if (state.autoFollow || !state.selectedJobId) {
       await selectJob(data.job_id)
     }
   })
 
-  for (const evtName of ['job_progress', 'job_agent', 'job_done', 'job_error', 'job_cancelled', 'job_applied']) {
+  for (const evtName of ['job_progress', 'job_agent']) {
     es.addEventListener(evtName, e => {
       const data = JSON.parse(e.data)
-      refreshIfSelected(data.job_id)
+      scheduleRefresh(data.job_id, { immediate: false })
+    })
+  }
+
+  for (const evtName of ['job_done', 'job_error', 'job_cancelled', 'job_applied']) {
+    es.addEventListener(evtName, e => {
+      const data = JSON.parse(e.data)
+      scheduleRefresh(data.job_id, { immediate: true })
     })
   }
 }

@@ -233,10 +233,14 @@ async function packWorkspaceContext({
   )
 
   if (!hasLocalArgs) {
+    const slotNames = inlineFiles.map(f => String(f.name || '').trim()).filter(Boolean)
     return {
       files: inlineFiles,
       workspaceRoot: null,
       localFileMap: null,
+      editableSlotNames: slotNames,
+      readonlySlotNames: [],
+      sourcePaths: slotNames,
       packingReport: null,
     }
   }
@@ -437,9 +441,15 @@ async function packWorkspaceContext({
   }
 
   // Final safety drop if empty/tiny residual still slightly exceeds cap
-  const finalFiles = allItems
-    .filter(item => item.editable || item.content.length > 0)
-    .map(item => ({ name: item.name, content: item.content }))
+  const keptItems = allItems.filter(item => item.editable || item.content.length > 0)
+  const finalFiles = keptItems.map(item => ({ name: item.name, content: item.content }))
+  const editableSlotNames = keptItems.filter(item => item.editable).map(item => item.name)
+  const readonlySlotNames = keptItems.filter(item => !item.editable).map(item => item.name)
+  const sourcePaths = [
+    ...resolvedEditable.map(item => item.relPath),
+    ...resolvedReadonly.map(item => item.relPath),
+    ...inlineItems.map(item => item.name),
+  ]
 
   const finalBytes = totalBytesOf(finalFiles)
   const packingReport = {
@@ -460,6 +470,9 @@ async function packWorkspaceContext({
     files: finalFiles,
     workspaceRoot: realRoot,
     localFileMap: Object.keys(localFileMap).length ? localFileMap : null,
+    editableSlotNames,
+    readonlySlotNames,
+    sourcePaths,
     packingReport,
   }
 }

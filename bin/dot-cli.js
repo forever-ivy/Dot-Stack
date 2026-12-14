@@ -366,21 +366,37 @@ async function main(argv = process.argv.slice(2), configOverrides = {}) {
     return
   }
 
-  if (cmd === 'apply') {
+    if (cmd === 'apply') {
     const jobId = positional[1]
     if (!jobId) throw new Error('Usage: dot-cli apply <job_id> [--dry-run] [--force]')
-    const job = await mcpCall(endpoint, 'dot_job', { job_id: jobId, include_full_content: true })
-    if (job.status !== 'done') throw new Error(`Job ${jobId} is not done (status=${job.status})`)
     const maps = loadCliMaps(config.cliMapsFile)
     const fileMap = maps[jobId]?.files
-    if (!fileMap) throw new Error(`No local file mapping recorded for job ${jobId}`)
-    const out = applyJobChanges(job, fileMap, { dryRun: Boolean(flags['dry-run']), force: Boolean(flags.force) })
-    if (out.applied.length === 0) {
-      console.log(out.message)
+    if (fileMap) {
+      const job = await mcpCall(endpoint, 'dot_job', { job_id: jobId, include_full_content: true })
+      if (job.status !== 'done') throw new Error(`Job ${jobId} is not done (status=${job.status})`)
+      const out = applyJobChanges(job, fileMap, { dryRun: Boolean(flags['dry-run']), force: Boolean(flags.force) })
+      if (out.applied.length === 0) {
+        console.log(out.message)
+        return
+      }
+      for (const item of out.applied) {
+        console.log(`${out.dryRun ? '[dry-run] would write' : '[applied]'} ${item.relPath || item.path} (${item.bytes} bytes)`)
+      }
       return
     }
-    for (const item of out.applied) {
-      console.log(`${out.dryRun ? '[dry-run] would write' : '[applied]'} ${item.relPath || item.path} (${item.bytes} bytes)`)
+    // Delegate v2 workspace_root jobs directly to server-side atomic dot_apply
+    const serverOut = await mcpCall(endpoint, 'dot_apply', {
+      job_id: jobId,
+      dry_run: Boolean(flags['dry-run']),
+      force: Boolean(flags.force),
+    })
+    const applied = serverOut.applied || []
+    if (applied.length === 0) {
+      console.log(serverOut.message || 'Job has no file changes to apply.')
+      return
+    }
+    for (const item of applied) {
+      console.log(`${serverOut.dry_run ? '[dry-run] would write' : '[applied]'} ${item.path} (${item.bytes} bytes)`)
     }
     return
   }
@@ -430,4 +446,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { packLocalFiles, applyJobChanges, parseArgs, mcpCall, saveCliMap, loadCliMaps }
+module.exports = { main, packLocalFiles, applyJobChanges, parseArgs, mcpCall, saveCliMap, loadCliMaps }
