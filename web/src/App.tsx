@@ -202,6 +202,7 @@ export function App() {
   const [promptExpanded, setPromptExpanded] = useState(false)
   const [promptOverflows, setPromptOverflows] = useState(false)
   const [showRawSummary, setShowRawSummary] = useState(false)
+  const [progressExpanded, setProgressExpanded] = useState(false)
   const [autoFollow, setAutoFollow] = useState(true)
   const [toast, setToast] = useState<string | null>(null)
   const [copiedFollowup, setCopiedFollowup] = useState(false)
@@ -275,6 +276,7 @@ export function App() {
     setSelectedJobId(id)
     setShowRawSummary(false)
     setPromptExpanded(false)
+    setProgressExpanded(false)
     setMobileDrawerOpen(false)
     setActiveView('tasks')
     try {
@@ -670,6 +672,21 @@ export function App() {
     return j.status === filter
   })
 
+  // Group [role] prefixed progress notes so each subagent card shows live/pre-abort findings
+  const progressByRole = (() => {
+    const map = new Map<string, { ts: string; text: string }[]>()
+    for (const p of selectedJob?.progress || []) {
+      const m = String(p.text || '').match(/^\[([^\]]+)\]\s*([\s\S]+)$/)
+      if (m) {
+        const key = m[1].trim().toLowerCase()
+        const list = map.get(key) || []
+        list.push({ ts: p.ts, text: m[2].trim() })
+        map.set(key, list)
+      }
+    }
+    return map
+  })()
+
   // Subagent cards assembly (normalizing stranded statuses when job is no longer running)
   const subagentCards = (() => {
     if (!selectedJob) return []
@@ -681,6 +698,19 @@ export function App() {
       }
       return s
     }
+    const findRoleProgress = (roleName?: string, label?: string) => {
+      const candidates = [
+        roleName,
+        label ? label.replace(/^\/root\//, '') : '',
+      ]
+        .filter(Boolean)
+        .map(s => String(s).trim().toLowerCase())
+      for (const k of candidates) {
+        const hits = progressByRole.get(k)
+        if (hits && hits.length > 0) return hits
+      }
+      return []
+    }
     const cards: {
       label: string
       effort?: string
@@ -689,30 +719,35 @@ export function App() {
       status: string
       duration_ms?: number | null
       content: string | null
+      progressNotes: { ts: string; text: string }[]
     }[] = []
     const usedIds = new Set<string>()
     for (const rep of selectedJob.result?.subagent_replies || []) {
       if (rep.agent_id) usedIds.add(rep.agent_id)
+      const label = rep.path || `/root/${rep.role || 'subagent'}`
       cards.push({
-        label: rep.path || `/root/${rep.role || 'subagent'}`,
+        label,
         effort: rep.effort || selectedJob.effort,
         model: rep.model,
         downgraded: rep.downgraded,
         status: normalizeCardStatus(rep.status || 'completed'),
         duration_ms: rep.duration_ms,
         content: rep.content,
+        progressNotes: findRoleProgress(rep.role, label),
       })
     }
     for (const a of selectedJob.agents || []) {
       if (a.id && usedIds.has(a.id)) continue
+      const label = a.path || `/root/${a.role || a.id || 'subagent'}`
       cards.push({
-        label: a.path || `/root/${a.role || a.id || 'subagent'}`,
+        label,
         effort: a.effort || selectedJob.effort,
         model: a.model,
         downgraded: a.downgraded,
         status: normalizeCardStatus(a.status || 'started'),
         duration_ms: a.duration_ms,
         content: null,
+        progressNotes: findRoleProgress(a.role, label),
       })
     }
     return cards
@@ -1549,6 +1584,35 @@ export function App() {
                         </header>
                         {c.content ? (
                           <MarkdownView content={c.content} />
+                        ) : c.progressNotes.length > 0 ? (
+                          <div className="space-y-3">
+                            <div className="text-[12.5px] font-medium text-[var(--muted-foreground)]">
+                              {selectedJob.status === 'running'
+                                ? '思考中 · 已实时输出中间进展：'
+                                : '终稿未返回 · 以下为中止前已捕获的中间输出：'}
+                            </div>
+                            <ol className="space-y-2.5 border-l border-[var(--border)] pl-3.5">
+                              {c.progressNotes.map((note, nIdx) => {
+                                const d = new Date(note.ts)
+                                const hhmmss = Number.isFinite(d.getTime())
+                                  ? `${String(d.getHours()).padStart(2, '0')}:${String(
+                                      d.getMinutes()
+                                    ).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
+                                  : ''
+                                return (
+                                  <li key={nIdx} className="relative space-y-1">
+                                    <span className="absolute -left-[17.5px] top-2 h-1.5 w-1.5 rounded-full bg-[var(--muted-foreground)]" />
+                                    {hhmmss && (
+                                      <div className="font-mono text-[11.5px] text-[var(--muted-foreground)] tabular-nums">
+                                        {hhmmss}
+                                      </div>
+                                    )}
+                                    <MarkdownView content={note.text} />
+                                  </li>
+                                )
+                              })}
+                            </ol>
+                          </div>
                         ) : (
                           <div className="text-[13.5px] text-[var(--muted-foreground)]">
                             {selectedJob.status === 'running'
@@ -1621,20 +1685,50 @@ export function App() {
                   </section>
                 )}
 
-              {/* Live Running Timeline */}
-              {selectedJob.status === 'running' && (selectedJob.progress?.length || 0) > 0 && (
+              {/* Progress / Intermediate Findings Timeline (always shown when running or failed/interrupted; collapsible when done) */}
+              {(selectedJob.progress?.length || 0) > 0 && (
                 <section className="space-y-2">
-                  <span className="text-[13.5px] font-medium text-[var(--muted-foreground)]">
-                    调度进度
-                  </span>
-                  <ol className="space-y-2 border-l border-[var(--border)] pl-4">
-                    {(selectedJob.progress || []).map((p, idx) => (
-                      <li key={idx} className="relative text-[13px] text-[var(--muted-foreground)]">
-                        <span className="absolute -left-[19.5px] top-2 h-1.5 w-1.5 rounded-full bg-[var(--muted-foreground)]" />
-                        {p.text}
-                      </li>
-                    ))}
-                  </ol>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[13.5px] font-medium text-[var(--muted-foreground)]">
+                      {selectedJob.status === 'running'
+                        ? '调度进度'
+                        : selectedJob.status === 'done'
+                        ? `调度记录 (${selectedJob.progress!.length})`
+                        : `中止前调度记录 (${selectedJob.progress!.length})`}
+                    </span>
+                    {selectedJob.status === 'done' && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setProgressExpanded(v => !v)}
+                      >
+                        {progressExpanded ? '收起' : '展开'}
+                      </Button>
+                    )}
+                  </div>
+                  {(selectedJob.status !== 'done' || progressExpanded) && (
+                    <ol className="space-y-2 border-l border-[var(--border)] pl-4">
+                      {(selectedJob.progress || []).map((p, idx) => {
+                        const d = new Date(p.ts)
+                        const hhmmss = Number.isFinite(d.getTime())
+                          ? `${String(d.getHours()).padStart(2, '0')}:${String(
+                              d.getMinutes()
+                            ).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
+                          : ''
+                        return (
+                          <li key={idx} className="relative text-[13px] text-[var(--muted-foreground)]">
+                            <span className="absolute -left-[19.5px] top-2 h-1.5 w-1.5 rounded-full bg-[var(--muted-foreground)]" />
+                            {hhmmss && (
+                              <span className="mr-2 font-mono text-[11.5px] tabular-nums opacity-75">
+                                {hhmmss}
+                              </span>
+                            )}
+                            <span>{p.text}</span>
+                          </li>
+                        )
+                      })}
+                    </ol>
+                  )}
                 </section>
               )}
 
