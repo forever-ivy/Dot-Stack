@@ -24,7 +24,14 @@ function createDotStack(overrides = {}) {
   const jobStore = new JobStore(config.jobsFile, { maxJobs: config.maxJobs, ttlHours: config.jobTtlHours })
   const bridgeClient = overrides.bridgeClient || new BridgeClient({ host: config.bridgeHost, port: config.bridgePort })
   const jobRunner = new JobRunner({ bridgeClient, jobStore, settingsStore, presetsFile: config.presetsFile, dataDir: config.dataDir })
-  const handleMcp = createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile: config.presetsFile })
+  const handleMcp = createMcpHandler({
+    jobRunner,
+    jobStore,
+    settingsStore,
+    presetsFile: config.presetsFile,
+    bridgeClient,
+    magpieStateFile: config.magpieStateFile,
+  })
 
   // MCP HTTP Server: strictly serves /mcp for local MCP clients (blocks cross-origin browser CSRF & DNS rebinding)
   const mcpServer = http.createServer(async (req, res) => {

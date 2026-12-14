@@ -154,7 +154,7 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
   const server = http.createServer(async (req, res) => {
     const isMutatingWithJson =
       ((req.method === 'PATCH' || req.method === 'POST') && (req.url || '').startsWith('/api/settings')) ||
-      (req.method === 'POST' && ((req.url || '') === '/api/jobs' || /\/apply(?:\?|$)/.test(req.url || '')))
+      (req.method === 'POST' && ((req.url || '') === '/api/jobs' || /\/(apply|revert)(?:\?|$)/.test(req.url || '')))
     const guard = verifyLoopbackRequest(req, {
       allowNonLoopback,
       requireJsonContentType: isMutatingWithJson,
@@ -288,6 +288,23 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
       }
     }
 
+    // Revert previously applied job changes from UI (local-only)
+    const revertMatch = pathname.match(/^\/api\/jobs\/([0-9a-f-]+)\/revert$/i)
+    if (req.method === 'POST' && revertMatch) {
+      try {
+        const raw = await readBodyWithLimit(req, 64 * 1024)
+        const body = raw ? JSON.parse(raw) : {}
+        const result = jobRunner.revertJob(revertMatch[1], {
+          dryRun: Boolean(body.dry_run),
+          force: Boolean(body.force),
+        })
+        return sendJson(res, 200, result)
+      } catch (err) {
+        const status = err.code === 'CONFLICT' ? 409 : 400
+        return sendJson(res, status, { error: err.message, conflicts: err.conflicts })
+      }
+    }
+
     // Cancel job
     const cancelMatch = pathname.match(/^\/api\/jobs\/([0-9a-f-]+)\/cancel$/i)
     if (req.method === 'POST' && cancelMatch) {
@@ -310,4 +327,4 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
   return server
 }
 
-module.exports = { createUiServer, readBodyWithLimit, verifyLoopbackRequest }
+module.exports = { createUiServer, readBodyWithLimit, verifyLoopbackRequest, readCredentialStatus }

@@ -75,6 +75,9 @@ class JobStore {
     try {
       fs.unlinkSync(path.join(this.changesDir, `${id}.json`))
     } catch {}
+    try {
+      fs.unlinkSync(path.join(this.changesDir, `${id}.backup.json`))
+    } catch {}
   }
 
   _hydrateJob(job) {

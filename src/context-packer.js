@@ -161,6 +161,119 @@ function generateRepoMap(realRoot, { maxFiles = 180, maxBytes = 20 * 1024 } = {}
   return text
 }
 
+function globToRegExp(pattern) {
+  let pat = String(pattern || '').trim().replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!pat) return null
+  // Expand simple brace alternatives like *.{js,ts}
+  const braceMatch = pat.match(/\{([^{}]+)\}/)
+  if (braceMatch) {
+    const parts = braceMatch[1].split(',').map(s => s.trim()).filter(Boolean)
+    if (parts.length > 0) {
+      const regexes = parts
+        .map(p => globToRegExp(pat.slice(0, braceMatch.index) + p + pat.slice(braceMatch.index + braceMatch[0].length)))
+        .filter(Boolean)
+      return { test: str => regexes.some(r => r.test(str)) }
+    }
+  }
+
+  let re = '^'
+  for (let i = 0; i < pat.length; i++) {
+    const ch = pat[i]
+    if (ch === '*') {
+      if (pat[i + 1] === '*') {
+        if (pat[i + 2] === '/') {
+          re += '(?:.+/)?'
+          i += 2
+        } else {
+          re += '.*'
+          i += 1
+        }
+      } else {
+        re += '[^/]*'
+      }
+    } else if (ch === '?') {
+      re += '[^/]'
+    } else if ('+()^$.[]|\\'.includes(ch)) {
+      re += '\\' + ch
+    } else {
+      re += ch
+    }
+  }
+  re += '$'
+  return new RegExp(re)
+}
+
+function expandWorkspaceGlobs(realRoot, patterns = [], { maxMatches = 80 } = {}) {
+  const matchers = (Array.isArray(patterns) ? patterns : [])
+    .map(globToRegExp)
+    .filter(Boolean)
+  if (matchers.length === 0) return []
+
+  const matchedRelPaths = []
+  function walk(dir) {
+    if (matchedRelPaths.length >= maxMatches) return
+    let entries
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const ent of entries) {
+      if (matchedRelPaths.length >= maxMatches) return
+      if (ent.name.startsWith('.') && ent.name !== '.env.example') continue
+      const full = path.join(dir, ent.name)
+      if (ent.isDirectory()) {
+        if (IGNORED_DIRS.has(ent.name)) continue
+        walk(full)
+      } else if (ent.isFile()) {
+        let realFull
+        try {
+          realFull = fs.realpathSync(full)
+        } catch {
+          continue
+        }
+        if (realFull !== realRoot && !realFull.startsWith(realRoot + path.sep)) continue
+        const rel = path.relative(realRoot, realFull).replace(/\\/g, '/')
+        if (!matchers.some(m => m.test(rel))) continue
+        try {
+          const buf = fs.readFileSync(realFull)
+          if (buf.includes(0)) continue // skip binary files automatically in glob expansion
+          matchedRelPaths.push(path.relative(realRoot, realFull))
+        } catch {}
+      }
+    }
+  }
+
+  walk(realRoot)
+  return matchedRelPaths
+}
+
+function getGitChangedPaths(realRoot, { maxFiles = MAX_BRIDGE_FILES } = {}) {
+  try {
+    const out = execFileSync('git', ['status', '--porcelain'], { cwd: realRoot, encoding: 'utf8', timeout: 5000 })
+    const relPaths = []
+    for (const line of out.split(/\r?\n/)) {
+      if (!line.trim() || relPaths.length >= maxFiles) continue
+      const status = line.slice(0, 2)
+      if (status.includes('D')) continue
+      let rel = line.slice(3).trim()
+      if (rel.includes(' -> ')) rel = rel.split(' -> ').pop().trim()
+      if (rel.startsWith('"') && rel.endsWith('"')) rel = rel.slice(1, -1)
+      try {
+        const info = resolveInsideWorkspace(realRoot, rel, { allowMissing: false })
+        if (!fs.statSync(info.absPath).isFile()) continue
+        const buf = fs.readFileSync(info.absPath)
+        if (buf.includes(0)) continue
+        relPaths.push(info.relPath)
+      } catch {}
+    }
+    return relPaths
+  } catch {
+    return []
+  }
+}
+
 function getGitDiffSnapshot(realRoot) {
   try {
     const status = execFileSync('git', ['status', '--short'], { cwd: realRoot, encoding: 'utf8', timeout: 5000 }).trim()
@@ -224,7 +337,9 @@ function allocateUniqueName(relPath, baseCounts, usedNames) {
 async function packWorkspaceContext({
   workspaceRoot,
   editablePaths = [],
+  editableFromGit = false,
   readonlyPaths = [],
+  readonlyGlobs = [],
   inlineFiles = [],
   includeGitDiff = false,
   includeRepoMap = false,
@@ -237,7 +352,9 @@ async function packWorkspaceContext({
   const hasLocalArgs = Boolean(
     workspaceRoot ||
     editablePaths.length ||
+    editableFromGit ||
     readonlyPaths.length ||
+    readonlyGlobs.length ||
     includeGitDiff ||
     includeRepoMap ||
     mediaPaths.length ||
@@ -263,8 +380,18 @@ async function packWorkspaceContext({
   }
 
   const realRoot = workspaceRoot ? resolveWorkspaceRoot(workspaceRoot) : null
-  if ((editablePaths.length || readonlyPaths.length || includeGitDiff || includeRepoMap || mediaPaths.length) && !realRoot) {
-    throw new Error('workspace_root is required when using editable_paths, readonly_paths, media_paths, include_git_diff, or include_repo_map')
+  if ((editablePaths.length || editableFromGit || readonlyPaths.length || readonlyGlobs.length || includeGitDiff || includeRepoMap || mediaPaths.length) && !realRoot) {
+    throw new Error('workspace_root is required when using editable_paths, editable_from_git, readonly_paths, readonly_globs, media_paths, include_git_diff, or include_repo_map')
+  }
+
+  const effectiveEditableInputs = [...editablePaths]
+  if (editableFromGit && realRoot) {
+    effectiveEditableInputs.push(...getGitChangedPaths(realRoot))
+  }
+
+  const effectiveReadonlyInputs = [...readonlyPaths]
+  if (readonlyGlobs.length > 0 && realRoot) {
+    effectiveReadonlyInputs.push(...expandWorkspaceGlobs(realRoot, readonlyGlobs))
   }
 
   const usedNames = new Set()
@@ -275,7 +402,7 @@ async function packWorkspaceContext({
 
   // Resolve editable paths (highest priority, never truncated, kept as individual files)
   const resolvedEditable = []
-  for (const p of editablePaths) {
+  for (const p of effectiveEditableInputs) {
     const info = resolveInsideWorkspace(realRoot, p, { allowMissing: true })
     if (seenAbs.has(info.absPath)) continue
     seenAbs.add(info.absPath)
@@ -283,10 +410,21 @@ async function packWorkspaceContext({
     resolvedEditable.push({ ...info, content: snap.content, missing: snap.missing })
   }
 
-  // Resolve readonly paths
+  // Resolve readonly paths (also gracefully expands directory paths into non-binary text files)
   const resolvedReadonly = []
-  for (const p of readonlyPaths) {
+  for (const p of effectiveReadonlyInputs) {
     const info = resolveInsideWorkspace(realRoot, p, { allowMissing: false })
+    if (fs.existsSync(info.absPath) && fs.statSync(info.absPath).isDirectory()) {
+      const subMatches = expandWorkspaceGlobs(realRoot, [`${info.relPath.replace(/\\/g, '/')}/**`], { maxMatches: 40 })
+      for (const subRel of subMatches) {
+        const subInfo = resolveInsideWorkspace(realRoot, subRel, { allowMissing: false })
+        if (seenAbs.has(subInfo.absPath)) continue
+        seenAbs.add(subInfo.absPath)
+        const snap = readTextSnapshot(subInfo.absPath, { allowMissing: false })
+        resolvedReadonly.push({ ...subInfo, content: snap.content })
+      }
+      continue
+    }
     if (seenAbs.has(info.absPath)) continue
     seenAbs.add(info.absPath)
     const snap = readTextSnapshot(info.absPath, { allowMissing: false })
@@ -566,6 +704,8 @@ function buildDeltaReadonlyPayload({
 module.exports = {
   resolveWorkspaceRoot,
   resolveInsideWorkspace,
+  expandWorkspaceGlobs,
+  getGitChangedPaths,
   generateRepoMap,
   getGitDiffSnapshot,
   truncateHeadTail,

@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { EventEmitter } = require('node:events')
 const { randomUUID } = require('node:crypto')
-const { VALID_EFFORTS, VALID_MODES, VALID_STRATEGIES, clampEffortToCap, effectiveTimeoutsForEffort, detectModelDowngrade } = require('./config')
+const { atomicWriteJson, VALID_EFFORTS, VALID_MODES, VALID_STRATEGIES, clampEffortToCap, effectiveTimeoutsForEffort, detectModelDowngrade } = require('./config')
 const { buildDiffsForChanges } = require('./diff')
 const { decoratePromptForSubagentReplies, parseSubagentReplies } = require('./subagent-parser')
 const {
@@ -120,13 +120,16 @@ class JobRunner extends EventEmitter {
 
     const editablePaths = Array.isArray(rawArgs.editable_paths) ? rawArgs.editable_paths : []
     const readonlyPaths = Array.isArray(rawArgs.readonly_paths) ? rawArgs.readonly_paths : []
+    const readonlyGlobs = Array.isArray(rawArgs.readonly_globs) ? rawArgs.readonly_globs : []
     const mediaPaths = Array.isArray(rawArgs.media_paths) ? rawArgs.media_paths : []
     const commandOutputs = Array.isArray(rawArgs.command_outputs) ? rawArgs.command_outputs : []
 
     const packed = await packWorkspaceContext({
       workspaceRoot: rawArgs.workspace_root,
       editablePaths,
+      editableFromGit: Boolean(rawArgs.editable_from_git),
       readonlyPaths,
+      readonlyGlobs,
       inlineFiles,
       includeGitDiff: Boolean(rawArgs.include_git_diff),
       includeRepoMap: Boolean(rawArgs.include_repo_map),
@@ -823,7 +826,7 @@ class JobRunner extends EventEmitter {
   }
 
   waitForJob(jobId, waitSeconds = 0) {
-    const clampedSec = Math.min(25, Math.max(0, Number(waitSeconds) || 0))
+    const clampedSec = Math.min(60, Math.max(0, Number(waitSeconds) || 0))
     const job = this.jobStore.get(jobId)
     if (!job || job.status !== 'running' || clampedSec <= 0) {
       return Promise.resolve(job)
@@ -848,6 +851,10 @@ class JobRunner extends EventEmitter {
       const latest = this.jobStore.get(jobId)
       if (!latest || latest.status !== 'running') finish()
     })
+  }
+
+  _backupFilePath(jobId) {
+    return path.join(this.jobStore.changesDir, `${jobId}.backup.json`)
   }
 
   applyJob(jobId, { files: filterNames = null, dryRun = false, force = false } = {}) {
@@ -885,8 +892,9 @@ class JobRunner extends EventEmitter {
       }
       // Re-validate containment against symlink swaps or traversal
       const checked = resolveInsideWorkspace(realRoot, entry.absPath, { allowMissing: true })
-      if (!force && fs.existsSync(checked.absPath)) {
-        const currentDisk = fs.readFileSync(checked.absPath, 'utf8')
+      const existedOnDisk = fs.existsSync(checked.absPath)
+      const currentDisk = existedOnDisk ? fs.readFileSync(checked.absPath, 'utf8') : null
+      if (!force && existedOnDisk) {
         if (sha256(currentDisk) !== entry.sha256) {
           conflicts.push(checked.relPath)
         }
@@ -895,6 +903,8 @@ class JobRunner extends EventEmitter {
         name: ch.name,
         absPath: checked.absPath,
         relPath: checked.relPath,
+        existedBefore: existedOnDisk,
+        previousContent: currentDisk,
         content: ch.content,
         bytes: Buffer.byteLength(ch.content, 'utf8'),
       })
@@ -907,9 +917,28 @@ class JobRunner extends EventEmitter {
       throw err
     }
 
+    const backupFile = this._backupFilePath(jobId)
+    let existingBackups = {}
+    if (!dryRun && job.applied?.can_revert && fs.existsSync(backupFile)) {
+      try {
+        existingBackups = JSON.parse(fs.readFileSync(backupFile, 'utf8'))?.files || {}
+      } catch {}
+    }
+
+    const backupMap = { ...existingBackups }
     const appliedList = []
     for (const item of plan) {
       if (!dryRun) {
+        // Preserve original pre-first-apply snapshot if re-applying
+        const prevEntry = backupMap[item.name]
+        backupMap[item.name] = {
+          name: item.name,
+          absPath: item.absPath,
+          relPath: item.relPath,
+          existed: prevEntry ? prevEntry.existed : item.existedBefore,
+          content: prevEntry ? prevEntry.content : item.previousContent,
+          postApplySha256: sha256(item.content),
+        }
         fs.mkdirSync(path.dirname(item.absPath), { recursive: true })
         const tmp = `${item.absPath}.dot.tmp.${process.pid}.${Date.now()}`
         fs.writeFileSync(tmp, item.content, 'utf8')
@@ -920,11 +949,13 @@ class JobRunner extends EventEmitter {
     }
 
     if (!dryRun) {
+      atomicWriteJson(backupFile, { savedAt: new Date().toISOString(), files: backupMap })
       const appliedMeta = {
         at: new Date().toISOString(),
         files: appliedList.map(a => a.path),
+        can_revert: true,
       }
-      this.jobStore.update(jobId, { applied: appliedMeta, localFileMap: job.localFileMap })
+      this.jobStore.update(jobId, { applied: appliedMeta, reverted: null, localFileMap: job.localFileMap })
       this._emit('job_applied', { job_id: jobId, applied: appliedMeta })
     }
 
@@ -932,8 +963,91 @@ class JobRunner extends EventEmitter {
       ok: true,
       job_id: jobId,
       dry_run: dryRun,
+      can_revert: !dryRun,
       workspace_root: realRoot,
       applied: appliedList,
+    }
+  }
+
+  revertJob(jobId, { dryRun = false, force = false } = {}) {
+    const job = this.jobStore.get(jobId)
+    if (!job) throw new Error(`Unknown job_id: ${jobId}`)
+    if (!job.workspaceRoot || !job.localFileMap) {
+      throw new Error(`Job ${jobId} has no workspace_root mapping`)
+    }
+    const backupFile = this._backupFilePath(jobId)
+    if (!fs.existsSync(backupFile)) {
+      throw new Error(`No pre-apply backup found for job ${jobId} (either not applied yet or already reverted)`)
+    }
+    const parsed = JSON.parse(fs.readFileSync(backupFile, 'utf8'))
+    const entries = Object.values(parsed?.files || {})
+    if (entries.length === 0) {
+      throw new Error(`Backup for job ${jobId} is empty`)
+    }
+
+    const realRoot = resolveWorkspaceRoot(job.workspaceRoot)
+    const conflicts = []
+    const plan = []
+
+    for (const entry of entries) {
+      const checked = resolveInsideWorkspace(realRoot, entry.absPath, { allowMissing: true })
+      if (!force) {
+        if (!fs.existsSync(checked.absPath)) {
+          conflicts.push(checked.relPath)
+        } else {
+          const currentDisk = fs.readFileSync(checked.absPath, 'utf8')
+          if (entry.postApplySha256 && sha256(currentDisk) !== entry.postApplySha256) {
+            conflicts.push(checked.relPath)
+          }
+        }
+      }
+      plan.push({ ...entry, absPath: checked.absPath, relPath: checked.relPath })
+    }
+
+    if (conflicts.length > 0) {
+      const err = new Error(`Local files were modified after dot_apply (pass force=true to revert anyway): ${conflicts.join(', ')}`)
+      err.code = 'CONFLICT'
+      err.conflicts = conflicts
+      throw err
+    }
+
+    const revertedList = []
+    for (const item of plan) {
+      if (!dryRun) {
+        if (!item.existed) {
+          if (fs.existsSync(item.absPath)) fs.unlinkSync(item.absPath)
+          if (job.localFileMap[item.name]) job.localFileMap[item.name].sha256 = sha256('')
+        } else {
+          fs.mkdirSync(path.dirname(item.absPath), { recursive: true })
+          const tmp = `${item.absPath}.dot.rev.${process.pid}.${Date.now()}`
+          fs.writeFileSync(tmp, item.content, 'utf8')
+          fs.renameSync(tmp, item.absPath)
+          if (job.localFileMap[item.name]) job.localFileMap[item.name].sha256 = sha256(item.content)
+        }
+      }
+      revertedList.push({
+        name: item.name,
+        path: item.relPath,
+        action: item.existed ? 'restored' : 'deleted_new_file',
+      })
+    }
+
+    if (!dryRun) {
+      try { fs.unlinkSync(backupFile) } catch {}
+      const revertedMeta = {
+        at: new Date().toISOString(),
+        files: revertedList.map(r => r.path),
+      }
+      this.jobStore.update(jobId, { applied: null, reverted: revertedMeta, localFileMap: job.localFileMap })
+      this._emit('job_reverted', { job_id: jobId, reverted: revertedMeta })
+    }
+
+    return {
+      ok: true,
+      job_id: jobId,
+      dry_run: dryRun,
+      workspace_root: realRoot,
+      reverted: revertedList,
     }
   }
 
@@ -1045,7 +1159,9 @@ class JobRunner extends EventEmitter {
       workspace_root: job.workspaceRoot || null,
       packing_report: job.packingReport || null,
       applied: job.applied || null,
+      reverted: job.reverted || null,
       can_apply: Boolean(job.status === 'done' && job.workspaceRoot && job.localFileMap && hasStoredChanges),
+      can_revert: Boolean(job.applied?.can_revert),
       files: job.args?.filesMeta || [],
       progress: job.progress || [],
       agents,

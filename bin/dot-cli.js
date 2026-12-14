@@ -256,6 +256,7 @@ Usage:
 
   dot-cli watch <job_id> [--interval <sec>]
   dot-cli apply <job_id> [--dry-run] [--force]
+  dot-cli revert <job_id> [--dry-run] [--force]
   dot-cli cancel <job_id>
   dot-cli jobs [--limit <n>]
   dot-cli config [--default-effort <lvl>] [--max-effort <lvl|none>] [--default-count <1-4>] [--max-concurrency <1-8>] [--reset]
@@ -397,6 +398,21 @@ async function main(argv = process.argv.slice(2), configOverrides = {}) {
     }
     for (const item of applied) {
       console.log(`${serverOut.dry_run ? '[dry-run] would write' : '[applied]'} ${item.path} (${item.bytes} bytes)`)
+    }
+    return
+  }
+
+  if (cmd === 'revert') {
+    const jobId = positional[1]
+    if (!jobId) throw new Error('Usage: dot-cli revert <job_id> [--dry-run] [--force]')
+    const serverOut = await mcpCall(endpoint, 'dot_revert', {
+      job_id: jobId,
+      dry_run: Boolean(flags['dry-run']),
+      force: Boolean(flags.force),
+    })
+    const reverted = serverOut.reverted || []
+    for (const item of reverted) {
+      console.log(`${serverOut.dry_run ? '[dry-run] would revert' : `[reverted:${item.action}]`} ${item.path}`)
     }
     return
   }

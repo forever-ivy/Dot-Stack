@@ -153,18 +153,18 @@ function populateGuideSnippets() {
     '你与 Dot-Stack（纯 delegate 多子代理大脑）按「你出手眼与验证，Dot 出多脑」协同工作：',
     '',
     '1. 派发前本地取证（≤ 10 秒）：',
-    '   - 切勿把大段文件内容塞进 MCP JSON！直接给 `dot_delegate_async` 传本机绝对路径 `workspace_root`，并按需填 `editable_paths`（允许修改的文件）、`readonly_paths`（参考代码/日志，超出 20 个自动合并）、`include_git_diff: true`、`include_repo_map: true`。',
+    '   - 切勿把大段文件内容塞进 MCP JSON！直接给 `dot_delegate_async` 传本机绝对路径 `workspace_root`，并按需填 `editable_paths`（或 `editable_from_git: true` 自动纳入当前 git 修改文件）、`readonly_paths` / `readonly_globs`（支持目录与 `src/**/*.js` 通配符）、`include_git_diff: true`、`include_repo_map: true`。',
     '   - 若有报错或测试日志，直接放进 `command_outputs: [{ name, content }]`。',
-    '   - 若涉及视频/音频审查，传 `media_paths: ["相对路径.mp4"]`，Dot-Stack 会自动用本机 ffmpeg 抽客观音画指标 `media_metrics.txt`。',
-    '2. 单次调用编排（省额度优先）：',
-    '   - 对同一问题只调用 **1 次** `dot_delegate_async`，传简短稳定的 `session` 名称以便自动识别并续接原对话。',
+    '   - 若涉及视频/音频审查，传 `media_paths: ["相对路径.mp4"]`，Dot-Stack 会自动抽客观音画指标（带本地磁盘缓存秒开）。',
+    '2. 单次调用编排（省额度 + 一步等待）：',
+    '   - 对同一问题只调用 **1 次** `dot_delegate_async`，传 `wait_seconds: 35`（快任务 1 次工具调用直接拿完整结果与 Diff，若超时未完再调 `dot_job(job_id, wait_seconds: 40)`）及稳定的 `session` 名称。',
     '   - 按场景选用预设 `preset`：`code_review` / `bug_hunt` / `media_qc`（单次云端合并多角色，省 50% 额度）/ `implement`（流水线实现+复核）。',
     '   - 面板为「Effort · 自动」时，对简单提取/选数/小改动可传 `effort: "low"` 或 `"medium"` 省额度；面板锁死固定档位时请勿强传 `model` 与高档 `effort`。',
-    '3. 等待结果：调用 `dot_job(job_id, wait_seconds: 20)` 长轮询直至 `done`。',
-    '4. 半自动落盘与验证闭环（硬上限最多自动回炉 2 轮）：',
-    '   - 审阅返回的 `diffs` 与 `subagent_replies`；若改动合理且无破坏风险，直接调用 `dot_apply(job_id)` 原子写回本机文件，然后立刻在本机跑测试/构建验证。',
-    '   - 若测试失败，将新报错放入 `command_outputs` 并带上本轮 `followup` 回炉 `dot_delegate_async` 修复；最多自动迭代 2 轮，仍未通过则停下来向用户汇报。',
-    '5. 最终忠实呈现各子代理核心结论、改动结果、验证输出与 `followup` ID。',
+    '3. 安全落盘、一键回滚与验证闭环（硬上限最多自动回炉 2 轮）：',
+    '   - 审阅返回的 `diffs` 与 `subagent_replies`；若改动合理，调用 `dot_apply(job_id)` 原子写盘（会自动备份原文件），随后立即跑本地测试验证。',
+    '   - 若落盘后发现方向不对需立刻恢复原状，调用 `dot_revert(job_id)` 一键无损还原；若测试小报错，放入 `command_outputs` 回炉修复（最多 2 轮）。',
+    '   - 若遇异常可调 `dot_config({})` 自检上游连通性、凭据有效期及是否处于额度冷却/模型降级状态。',
+    '4. 最终忠实呈现各子代理核心结论、改动结果、验证输出与 `followup` ID。',
   ].join('\n')
 
   $('agMcpCode').textContent = JSON.stringify({
@@ -401,6 +401,10 @@ function renderDiffs(job) {
     applyBtn.hidden = !job.can_apply
     applyBtn.textContent = job.applied ? '已落盘' : '落盘应用'
   }
+  const revertBtn = $('revertJobBtn')
+  if (revertBtn) {
+    revertBtn.hidden = !job.can_revert
+  }
 
   const container = $('diffsContainer')
   container.innerHTML = diffs.map((d, idx) => {
@@ -483,6 +487,7 @@ function renderInspector() {
     }
   }
   if (job.applied) parts.push('<span>已落盘</span>')
+  else if (job.reverted) parts.push('<span>已撤销落盘</span>')
   if (job.model_downgrade?.downgraded) {
     parts.push(`<span class="downgrade-pill">降级 ${escapeHtml(job.model_downgrade.to_model)} · 已熔断链</span>`)
   } else if (job.model_downgrade?.recovered) {
@@ -713,7 +718,7 @@ function connectSse() {
     })
   }
 
-  for (const evtName of ['job_done', 'job_error', 'job_cancelled', 'job_applied']) {
+  for (const evtName of ['job_done', 'job_error', 'job_cancelled', 'job_applied', 'job_reverted']) {
     es.addEventListener(evtName, e => {
       const data = JSON.parse(e.data)
       scheduleRefresh(data.job_id, { immediate: true })
@@ -904,6 +909,23 @@ function bindEvents() {
     const cmd = $('diffsCard').dataset.applyCmd
     if (cmd) { navigator.clipboard?.writeText(cmd); showToast('已复制') }
   })
+
+  if ($('revertJobBtn')) {
+    $('revertJobBtn').addEventListener('click', async () => {
+      if (!state.selectedJobId) return
+      const btn = $('revertJobBtn')
+      btn.disabled = true
+      try {
+        const res = await api(`/api/jobs/${encodeURIComponent(state.selectedJobId)}/revert`, { method: 'POST', body: '{}' })
+        showToast(`已撤销 ${res.reverted.length} 个文件的落盘`)
+        await selectJob(state.selectedJobId)
+      } catch (err) {
+        showToast(err.message)
+      } finally {
+        btn.disabled = false
+      }
+    })
+  }
 
   $('applyJobBtn').addEventListener('click', async () => {
     if (!state.selectedJobId) return

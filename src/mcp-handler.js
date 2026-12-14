@@ -2,6 +2,7 @@
 
 const { VALID_EFFORTS, VALID_SETTING_EFFORTS, VALID_SYNTHESIS_EFFORTS, VALID_MODES, VALID_SETTING_MODES, VALID_STRATEGIES } = require('./config')
 const { listPresetSummaries } = require('./presets')
+const { readCredentialStatus } = require('./ui-server')
 const pkg = require('../package.json')
 
 const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-11-25', '2025-03-26']
@@ -25,7 +26,7 @@ function buildToolDefinitions(settingsStore, presetsFile) {
   return [
     {
       name: 'dot_delegate_async',
-      description: `Submit a coding or analysis task to ChatGPT Dot with 1–4 parallel/pipeline subagents. Returns job_id; poll with dot_job(wait_seconds=20), then call dot_apply(job_id) to write approved diffs back to disk.${panelHint}`,
+      description: `Submit a coding or analysis task to ChatGPT Dot with 1–4 subagents. Pass wait_seconds=30 (up to 60) to get the completed answer & diffs in a single tool call; if still running, continue with dot_job(job_id, wait_seconds=45). Use dot_apply / dot_revert to write or roll back changes safely.${panelHint}`,
       inputSchema: {
         type: 'object',
         required: ['prompt'],
@@ -42,11 +43,22 @@ function buildToolDefinitions(settingsStore, presetsFile) {
             items: { type: 'string' },
             description: 'Relative or absolute paths inside workspace_root that Dot is authorized to modify (kept as individual snapshots for dot_apply).',
           },
+          editable_from_git: {
+            type: 'boolean',
+            default: false,
+            description: 'Automatically include modified/untracked text files from git status inside workspace_root as editable_paths.',
+          },
           readonly_paths: {
             type: 'array',
             maxItems: 100,
             items: { type: 'string' },
-            description: 'Read-only reference files/logs inside workspace_root. Excess files beyond 20 slots are automatically bundled into context_bundle.txt.',
+            description: 'Read-only reference files or directories inside workspace_root. Excess files beyond 20 slots are automatically bundled into context_bundle.txt.',
+          },
+          readonly_globs: {
+            type: 'array',
+            maxItems: 20,
+            items: { type: 'string' },
+            description: 'Glob patterns inside workspace_root to attach as read-only context (e.g. ["src/**/*.js", "docs/*.md"]).',
           },
           include_git_diff: {
             type: 'boolean',
@@ -140,6 +152,13 @@ function buildToolDefinitions(settingsStore, presetsFile) {
             type: 'string',
             description: 'Optional dot_<uuid> followup id (or "auto") to continue a previous cloud session.',
           },
+          wait_seconds: {
+            type: 'integer',
+            minimum: 0,
+            maximum: 60,
+            default: 0,
+            description: 'Optional inline wait (0–60s). Set e.g. 30–45 so fast tasks return full results in 1 single tool call without extra dot_job polling.',
+          },
           include_full_content: {
             type: 'boolean',
             description: 'Whether dot_job includes full replacement contents in changes[]. Defaults to false when workspace_root/editable_paths is used (saving host context; use dot_apply to write back).',
@@ -177,9 +196,9 @@ function buildToolDefinitions(settingsStore, presetsFile) {
           wait_seconds: {
             type: 'integer',
             minimum: 0,
-            maximum: 25,
+            maximum: 60,
             default: 0,
-            description: 'Optional long-poll wait (0–25s). Recommended: 20.',
+            description: 'Optional long-poll wait (0–60s). Recommended: 30.',
           },
           include_full_content: {
             type: 'boolean',
@@ -216,6 +235,28 @@ function buildToolDefinitions(settingsStore, presetsFile) {
       },
     },
     {
+      name: 'dot_revert',
+      description: 'Atomically roll back file changes previously written by dot_apply(job_id) back to their exact pre-apply state (restoring overwritten files and removing newly created files), even without a git commit.',
+      inputSchema: {
+        type: 'object',
+        required: ['job_id'],
+        additionalProperties: false,
+        properties: {
+          job_id: { type: 'string' },
+          dry_run: {
+            type: 'boolean',
+            default: false,
+            description: 'Preview files that would be restored/removed without touching disk.',
+          },
+          force: {
+            type: 'boolean',
+            default: false,
+            description: 'Revert even if local files were manually edited after dot_apply.',
+          },
+        },
+      },
+    },
+    {
       name: 'dot_jobs',
       description: 'List recent Dot jobs with job_id, status, effort, subagent progress, followup id, and task summary.',
       inputSchema: {
@@ -240,7 +281,7 @@ function buildToolDefinitions(settingsStore, presetsFile) {
     },
     {
       name: 'dot_config',
-      description: 'View or update live runtime settings (default_effort, max_effort, default_count, default_mode, default_preset, default_strategy, synthesis_effort, max_concurrency, timeouts) and list available presets.',
+      description: 'View or update live runtime settings, list available presets, and inspect upstream health / credential expiry / quota & model-downgrade diagnostics.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -274,7 +315,54 @@ function buildToolDefinitions(settingsStore, presetsFile) {
   ]
 }
 
-function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile }) {
+function collectRecentAlerts(jobStore) {
+  const recent = jobStore.list(10)
+  const twoHoursMs = 2 * 3600 * 1000
+  const now = Date.now()
+  let quotaAlert = null
+  let downgradeAlert = null
+
+  for (const j of recent) {
+    const ts = Date.parse(j.finishedAt || j.createdAt || '') || 0
+    if (!ts || (now - ts) > twoHoursMs) continue
+    if (!quotaAlert && j.status === 'error' && /usage limit|quota|rate limit/i.test(j.error || '')) {
+      quotaAlert = {
+        job_id: j.id,
+        at: j.finishedAt || j.createdAt,
+        error: j.error,
+      }
+    }
+    if (!downgradeAlert && j.result?.model_downgrade?.downgraded) {
+      downgradeAlert = {
+        job_id: j.id,
+        at: j.finishedAt || j.createdAt,
+        ...j.result.model_downgrade,
+      }
+    }
+  }
+  return {
+    quota_exhausted: quotaAlert,
+    model_downgrade: downgradeAlert,
+  }
+}
+
+function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile, bridgeClient = null, magpieStateFile = null }) {
+  async function buildDiagnostics() {
+    const settings = settingsStore.get()
+    const bridge = bridgeClient ? await bridgeClient.checkHealth() : null
+    const credentials = magpieStateFile ? readCredentialStatus(magpieStateFile) : { available: false }
+    return {
+      bridge,
+      credentials,
+      queue: {
+        running: jobStore.countRunning(),
+        max_concurrency: settings.max_concurrency,
+        running_job_ids: jobStore.getRunningIds(),
+      },
+      recent_alerts: collectRecentAlerts(jobStore),
+    }
+  }
+
   async function handleSingle(msg) {
     const { id, method, params } = msg || {}
     if (msg?.jsonrpc !== '2.0' || typeof method !== 'string') {
@@ -321,8 +409,19 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile }) {
 
       if (name === 'dot_delegate_async') {
         try {
-          const job = await jobRunner.submit(args, { source: 'mcp' })
-          const formatted = jobRunner.formatJob(job)
+          let job = await jobRunner.submit(args, { source: 'mcp' })
+          const waitSec = Number(args.wait_seconds) || 0
+          if (waitSec > 0) {
+            job = await jobRunner.waitForJob(job.id, waitSec)
+          }
+          const formatted = jobRunner.formatJob(job, { includeFullContent: args.include_full_content })
+          if (waitSec > 0 && formatted.status !== 'running') {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: textResult(formatted),
+            }
+          }
           return {
             jsonrpc: '2.0',
             id,
@@ -341,7 +440,8 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile }) {
               parent_followup: formatted.parent_followup,
               matched_session_reason: formatted.matched_session_reason,
               packing_report: formatted.packing_report,
-              hint: 'Call dot_job(job_id, wait_seconds=20) to wait cleanly. When diffs are ready, review them and call dot_apply(job_id).',
+              ...(waitSec > 0 ? { progress: formatted.progress, agents: formatted.agents } : {}),
+              hint: 'Call dot_job(job_id, wait_seconds=30) to wait cleanly. When diffs are ready, review them and call dot_apply(job_id) (or dot_revert(job_id) to undo).',
             }),
           }
         } catch (err) {
@@ -353,6 +453,18 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile }) {
         try {
           const res = jobRunner.applyJob(args.job_id, {
             files: args.files,
+            dryRun: Boolean(args.dry_run),
+            force: Boolean(args.force),
+          })
+          return { jsonrpc: '2.0', id, result: textResult(res) }
+        } catch (err) {
+          return { jsonrpc: '2.0', id, result: textResult({ error: err.message, conflicts: err.conflicts }, { isError: true }) }
+        }
+      }
+
+      if (name === 'dot_revert') {
+        try {
+          const res = jobRunner.revertJob(args.job_id, {
             dryRun: Boolean(args.dry_run),
             force: Boolean(args.force),
           })
@@ -393,18 +505,19 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile }) {
       if (name === 'dot_config') {
         try {
           const presets = listPresetSummaries(presetsFile)
+          const diagnostics = await buildDiagnostics()
           if (args.reset === true) {
             const next = settingsStore.reset()
             jobRunner._emit('settings_updated', next)
-            return { jsonrpc: '2.0', id, result: textResult({ updated: true, reset: true, settings: next, presets }) }
+            return { jsonrpc: '2.0', id, result: textResult({ updated: true, reset: true, settings: next, presets, diagnostics }) }
           }
           const keys = Object.keys(args).filter(k => k !== 'reset')
           if (keys.length === 0) {
-            return { jsonrpc: '2.0', id, result: textResult({ updated: false, settings: settingsStore.get(), presets }) }
+            return { jsonrpc: '2.0', id, result: textResult({ updated: false, settings: settingsStore.get(), presets, diagnostics }) }
           }
           const next = settingsStore.update(args)
           jobRunner._emit('settings_updated', next)
-          return { jsonrpc: '2.0', id, result: textResult({ updated: true, settings: next, presets }) }
+          return { jsonrpc: '2.0', id, result: textResult({ updated: true, settings: next, presets, diagnostics }) }
         } catch (err) {
           return { jsonrpc: '2.0', id, result: textResult({ error: err.message }, { isError: true }) }
         }

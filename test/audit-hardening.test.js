@@ -844,3 +844,141 @@ test('Caching: multi-turn delta readonly deduplication, full-file fallback on ex
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('Toolset Completeness: inline wait_seconds one-call completion, readonly_globs + editable_from_git, dot_revert rollback, and dot_config diagnostics', async () => {
+  const { execFileSync } = require('node:child_process')
+  const seenFiles = []
+  let failWithQuotaOnce = false
+
+  const mockBridge = http.createServer((req, res) => {
+    if (req.url === '/index.html') {
+      res.writeHead(200)
+      return res.end('<script>const UI_TOKEN = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"</script>')
+    }
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      return res.end(JSON.stringify({ ok: true, provider: 'codex-aeon' }))
+    }
+    if (req.url === '/api/ui/delegate') {
+      let raw = ''
+      req.on('data', c => { raw += c })
+      req.on('end', () => {
+        const body = JSON.parse(raw)
+        if (failWithQuotaOnce) {
+          failWithQuotaOnce = false
+          res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
+          res.write(JSON.stringify({ type: 'error', message: "You've hit your usage limit. Try again at 10:06 PM." }) + '\n')
+          return res.end()
+        }
+        seenFiles.push((body.files || []).map(f => f.name))
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
+        res.write(JSON.stringify({
+          type: 'result',
+          summary: 'One-call completed with edits.',
+          changes: [
+            { name: 'dirty.js', content: 'module.exports = "dot_edited"\n' },
+            { name: 'brand_new.js', content: 'module.exports = "created"\n' },
+          ],
+          followup: 'dot_complete_1',
+          agents: [],
+          model: body.model,
+          requestedEffort: body.effort,
+        }) + '\n')
+        res.end()
+      })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise(r => mockBridge.listen(0, '127.0.0.1', r))
+  const bridgePort = mockBridge.address().port
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'dot-stack-comp-ws-'))
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dot-stack-comp-data-'))
+
+  // Init git repo with an uncommitted local edit (simulating user's dirty working tree before dot_apply!)
+  execFileSync('git', ['init'], { cwd: ws, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: ws, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: ws, stdio: 'ignore' })
+  fs.mkdirSync(path.join(ws, 'docs/sub'), { recursive: true })
+  fs.writeFileSync(path.join(ws, 'dirty.js'), 'module.exports = "committed"\n')
+  fs.writeFileSync(path.join(ws, 'docs/guide.md'), '# Guide\n')
+  fs.writeFileSync(path.join(ws, 'docs/sub/spec.md'), '# Spec\n')
+  execFileSync('git', ['add', '.'], { cwd: ws, stdio: 'ignore' })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: ws, stdio: 'ignore' })
+
+  // User makes an uncommitted edit on dirty.js before calling Dot
+  fs.writeFileSync(path.join(ws, 'dirty.js'), 'module.exports = "user_uncommitted_draft"\n')
+
+  const stack = createDotStack({
+    skipDotEnv: true,
+    mcpPort: 0,
+    uiEnabled: false,
+    bridgePort,
+    dataDir,
+  })
+  const { mcpPort } = await stack.start()
+
+  const callTool = async (name, args = {}) => {
+    const r = await rawHttp({
+      port: mcpPort,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })
+    const parsed = JSON.parse(r.body)
+    return { isError: Boolean(parsed.result.isError), data: JSON.parse(parsed.result.content[0].text) }
+  }
+
+  try {
+    // 1) One-call wait_seconds + editable_from_git + readonly_globs + new file in editable_paths
+    const oneCall = await callTool('dot_delegate_async', {
+      prompt: '更新 dirty.js 并新建 brand_new.js',
+      workspace_root: ws,
+      editable_from_git: true,
+      editable_paths: ['brand_new.js'],
+      readonly_globs: ['docs/**/*.md'],
+      mode: 'workspace_write',
+      wait_seconds: 5,
+    })
+    assert.equal(oneCall.isError, false)
+    // Returned completed job directly in 1 single tool call without needing dot_job!
+    assert.equal(oneCall.data.status, 'done')
+    assert.equal(oneCall.data.can_apply, true)
+    assert.ok(seenFiles[0].includes('dirty.js'))
+    assert.ok(seenFiles[0].includes('guide.md'))
+    assert.ok(seenFiles[0].includes('spec.md'))
+
+    // 2) dot_apply writes dirty.js & brand_new.js while backing up user's uncommitted draft
+    const app = await callTool('dot_apply', { job_id: oneCall.data.job_id })
+    assert.equal(app.isError, false)
+    assert.equal(app.data.can_revert, true)
+    assert.equal(fs.readFileSync(path.join(ws, 'dirty.js'), 'utf8'), 'module.exports = "dot_edited"\n')
+    assert.equal(fs.readFileSync(path.join(ws, 'brand_new.js'), 'utf8'), 'module.exports = "created"\n')
+
+    // Post-apply manual edit triggers conflict guard on dot_revert unless force=true
+    fs.writeFileSync(path.join(ws, 'dirty.js'), 'module.exports = "manual_tweak"\n')
+    const revConflict = await callTool('dot_revert', { job_id: oneCall.data.job_id })
+    assert.equal(revConflict.isError, true)
+    assert.match(revConflict.data.error, /modified after dot_apply/i)
+
+    // Forced revert restores user's exact pre-apply uncommitted draft AND deletes brand_new.js!
+    const revOk = await callTool('dot_revert', { job_id: oneCall.data.job_id, force: true })
+    assert.equal(revOk.isError, false)
+    assert.equal(fs.readFileSync(path.join(ws, 'dirty.js'), 'utf8'), 'module.exports = "user_uncommitted_draft"\n')
+    assert.equal(fs.existsSync(path.join(ws, 'brand_new.js')), false)
+
+    // 3) Trigger a quota limit error and verify dot_config surfaces live bridge health + quota_exhausted alert
+    failWithQuotaOnce = true
+    await callTool('dot_delegate_async', { prompt: 'trigger quota check', wait_seconds: 5, new_session: true })
+    const cfg = await callTool('dot_config', {})
+    assert.equal(cfg.data.diagnostics.bridge.ok, true)
+    assert.ok(cfg.data.diagnostics.recent_alerts.quota_exhausted)
+    assert.match(cfg.data.diagnostics.recent_alerts.quota_exhausted.error, /usage limit/i)
+  } finally {
+    await stack.stop()
+    await new Promise(r => mockBridge.close(r))
+    fs.rmSync(ws, { recursive: true, force: true })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
