@@ -5,6 +5,7 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const { execFileSync } = require('node:child_process')
 const { probeMediaFiles } = require('./media-probe')
+const { isEditableName } = require('./write-scope')
 
 const MAX_BRIDGE_FILES = 20
 const SAFE_TOTAL_BYTES = 500 * 1024 // Leave 12 KB headroom under bridge's 512 KB cap
@@ -667,7 +668,6 @@ function buildDeltaReadonlyPayload({
   if (!parentSentHashes || typeof parentSentHashes !== 'object' || !Array.isArray(fullFiles) || fullFiles.length === 0) {
     return { files: fullFiles, dedupedNames: [], savedBytes: 0, cacheNotice: '' }
   }
-  const editableSet = new Set(editableSlotNames || [])
   const deltaFiles = []
   const dedupedNames = []
   let savedBytes = 0
@@ -675,7 +675,7 @@ function buildDeltaReadonlyPayload({
   for (const f of fullFiles) {
     const bytes = Buffer.byteLength(f.content || '')
     const curHash = (currentFileHashes && currentFileHashes[f.name]) || sha256(f.content || '')
-    if (!editableSet.has(f.name) && bytes >= minDedupBytes && parentSentHashes[f.name] === curHash) {
+    if (!isEditableName(f.name, editableSlotNames) && bytes >= minDedupBytes && parentSentHashes[f.name] === curHash) {
       dedupedNames.push(f.name)
       savedBytes += bytes
     } else {

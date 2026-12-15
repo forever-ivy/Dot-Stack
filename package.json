@@ -14,6 +14,8 @@
   "scripts": {
     "start": "node ./bin/dot-mcp-server.js",
     "test": "node --test test/*.test.js",
+    "build:modules": "node web/node_modules/typescript/bin/tsc -p tsconfig.modules.json",
+    "test:modules": "node --test test/modules/*.test.cjs",
     "status": "bash ./scripts/status.sh",
     "build:ui": "npm --prefix web run build",
     "install:launchd": "bash ./scripts/install-launchd.sh",

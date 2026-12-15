@@ -1,4 +1,7 @@
+
 'use strict'
+
+const { unknownSnapshot } = require('./capabilities')
 
 const fs = require('node:fs')
 const http = require('node:http')
@@ -126,7 +129,7 @@ function readCredentialStatus(magpieStateFile) {
   }
 }
 
-function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsStore, tokenStats = null }) {
+function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsStore, tokenStats = null, capabilityService = null }) {
   const uiDir = path.resolve(config.repoRoot, 'ui')
   const sseClients = new Set()
 
@@ -175,6 +178,18 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
 
     const url = new URL(req.url || '/', 'http://127.0.0.1')
     const pathname = url.pathname
+
+    // Runtime capability snapshot. Must sit before the static-asset fallback,
+    // which otherwise swallows every non-/api/ GET request.
+    if (req.method === 'GET' && pathname === '/capabilities') {
+      try {
+        const refresh = ['1', 'true'].includes(String(url.searchParams.get('refresh') || '').toLowerCase())
+        const snapshot = capabilityService ? await capabilityService.getSnapshot({ refresh }) : unknownSnapshot()
+        return sendJson(res, 200, snapshot)
+      } catch {
+        return sendJson(res, 500, { error: 'capability snapshot failed' })
+      }
+    }
 
     // Static assets (React + shadcn/ui production bundle inside ui/)
     if (req.method === 'GET' && !pathname.startsWith('/api/')) {

@@ -7,6 +7,7 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const { execFileSync } = require('node:child_process')
 const { loadConfig, atomicWriteJson } = require('../src/config')
+const { resolveEffectiveAllowedRoots, assertWithinAnyAllowedRoot } = require('../src/allowed-roots')
 
 function sha256(str) {
   return crypto.createHash('sha256').update(str, 'utf8').digest('hex')
@@ -156,7 +157,7 @@ function saveCliMap(mapsFile, jobId, fileMap) {
   atomicWriteJson(mapsFile, maps)
 }
 
-function applyJobChanges(jobData, fileMap, { dryRun = false, force = false } = {}) {
+function applyJobChanges(jobData, fileMap, { dryRun = false, force = false, allowedRoots = null } = {}) {
   const changes = jobData?.result?.changes || []
   if (changes.length === 0) {
     return { applied: [], skipped: [], message: 'Job has no file changes to apply.' }
@@ -171,6 +172,9 @@ function applyJobChanges(jobData, fileMap, { dryRun = false, force = false } = {
     const entry = fileMap?.[ch.name]
     if (!entry || !entry.absPath) {
       throw new Error(`No local file mapping found for "${ch.name}". Was this job submitted via dot-cli?`)
+    }
+    if (Array.isArray(allowedRoots) && allowedRoots.length > 0) {
+      assertWithinAnyAllowedRoot(entry.absPath, allowedRoots)
     }
     if (!force && fs.existsSync(entry.absPath)) {
       const current = fs.readFileSync(entry.absPath, 'utf8')
@@ -375,7 +379,14 @@ async function main(argv = process.argv.slice(2), configOverrides = {}) {
     if (fileMap) {
       const job = await mcpCall(endpoint, 'dot_job', { job_id: jobId, include_full_content: true })
       if (job.status !== 'done') throw new Error(`Job ${jobId} is not done (status=${job.status})`)
-      const out = applyJobChanges(job, fileMap, { dryRun: Boolean(flags['dry-run']), force: Boolean(flags.force) })
+      const { SettingsStore } = require('../src/settings-store')
+      const settingsStore = new SettingsStore(config.settingsFile, config.defaultSettings)
+      let allowedRoots = settingsStore.getAllowedRoots()
+      if (!allowedRoots) {
+        const workspaceRoot = job.workspace_root || job.workspaceRoot
+        if (workspaceRoot) allowedRoots = resolveEffectiveAllowedRoots(workspaceRoot, settingsStore).allowedRoots
+      }
+      const out = applyJobChanges(job, fileMap, { dryRun: Boolean(flags['dry-run']), force: Boolean(flags.force), allowedRoots })
       if (out.applied.length === 0) {
         console.log(out.message)
         return

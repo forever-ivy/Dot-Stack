@@ -3,6 +3,7 @@
 const { VALID_EFFORTS, VALID_SETTING_EFFORTS, VALID_SYNTHESIS_EFFORTS, VALID_MODES, VALID_SETTING_MODES, VALID_STRATEGIES } = require('./config')
 const { listPresetSummaries } = require('./presets')
 const { readCredentialStatus } = require('./ui-server')
+const { unknownSnapshot } = require('./capabilities')
 const pkg = require('../package.json')
 
 const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-11-25', '2025-03-26']
@@ -308,7 +309,23 @@ function buildToolDefinitions(settingsStore, presetsFile) {
           default_strategy: { type: 'string', enum: VALID_STRATEGIES },
           synthesis_effort: { type: 'string', enum: VALID_SYNTHESIS_EFFORTS },
           anti_downgrade_retry: { type: 'boolean' },
+          allowed_roots: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Authorized workspace roots for dot_apply and dot_revert. Pass an empty array to clear; the next write re-adopts the workspace root of its own job.',
+          },
           reset: { type: 'boolean' },
+        },
+      },
+    },
+    {
+      name: 'dot_capabilities',
+      description: 'Read the runtime capability snapshot for cloud / local / gui, each with status and evidence. Query only: never requests OS permissions, mutates settings, starts a job, or calls a model.',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          refresh: { type: 'boolean', description: 'Bypass the cached snapshot and probe again.' },
         },
       },
     },
@@ -346,7 +363,7 @@ function collectRecentAlerts(jobStore) {
   }
 }
 
-function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile, bridgeClient = null, magpieStateFile = null }) {
+function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile, bridgeClient = null, magpieStateFile = null, capabilityService = null }) {
   async function buildDiagnostics() {
     const settings = settingsStore.get()
     const bridge = bridgeClient ? await bridgeClient.checkHealth() : null
@@ -445,7 +462,12 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile, bri
             }),
           }
         } catch (err) {
-          return { jsonrpc: '2.0', id, result: textResult({ error: err.message, active_job_ids: err.activeJobIds }, { isError: true }) }
+          return { jsonrpc: '2.0', id, result: textResult({
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.retryable === false ? { retryable: false } : {}),
+            active_job_ids: err.activeJobIds,
+          }, { isError: true }) }
         }
       }
 
@@ -518,6 +540,17 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile, bri
           const next = settingsStore.update(args)
           jobRunner._emit('settings_updated', next)
           return { jsonrpc: '2.0', id, result: textResult({ updated: true, settings: next, presets, diagnostics }) }
+        } catch (err) {
+          return { jsonrpc: '2.0', id, result: textResult({ error: err.message }, { isError: true }) }
+        }
+      }
+
+      if (name === 'dot_capabilities') {
+        try {
+          const snapshot = capabilityService
+            ? await capabilityService.getSnapshot({ refresh: Boolean(args.refresh) })
+            : unknownSnapshot()
+          return { jsonrpc: '2.0', id, result: textResult(snapshot) }
         } catch (err) {
           return { jsonrpc: '2.0', id, result: textResult({ error: err.message }, { isError: true }) }
         }

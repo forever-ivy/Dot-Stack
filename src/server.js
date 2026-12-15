@@ -1,6 +1,7 @@
 'use strict'
 
 const path = require('node:path')
+const fs = require('node:fs')
 const http = require('node:http')
 const { loadConfig } = require('./config')
 const { SettingsStore } = require('./settings-store')
@@ -10,6 +11,7 @@ const { JobRunner } = require('./job-runner')
 const { TokenStatsEngine } = require('./token-stats')
 const { createMcpHandler } = require('./mcp-handler')
 const { createUiServer, readBodyWithLimit, verifyLoopbackRequest } = require('./ui-server')
+const { createCapabilityService } = require('./capabilities')
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost'])
 
@@ -30,7 +32,41 @@ function createDotStack(overrides = {}) {
     magpieStateFile: config.magpieStateFile,
     jobStore,
   })
-  const jobRunner = new JobRunner({ bridgeClient, jobStore, settingsStore, presetsFile: config.presetsFile, dataDir: config.dataDir, tokenStats })
+  const jobRunner = new JobRunner({
+    bridgeClient,
+    jobStore,
+    settingsStore,
+    presetsFile: config.presetsFile,
+    dataDir: config.dataDir,
+    tokenStats,
+    nativeRouting: overrides.nativeRouting || {
+      enabled: process.env.DOT_CHANNEL_PREFLIGHT !== 'false',
+      probe: () => bridgeClient.checkHealth(),
+    },
+  })
+  const capabilityService = overrides.capabilityService || createCapabilityService({
+    cloud: async () => {
+      const health = await bridgeClient.checkHealth()
+      if (health.ok) {
+        return { status: 'available', evidence: 'verified', message: 'configured cloud channel healthy' }
+      }
+      return { status: 'unavailable', evidence: 'probe_failed', message: 'configured cloud channel unreachable' }
+    },
+    local: () => {
+      try {
+        fs.accessSync(config.repoRoot, fs.constants.R_OK)
+      } catch {
+        return { status: 'unavailable', evidence: 'permission_denied', message: 'workspace root not readable' }
+      }
+      try {
+        if (fs.existsSync(config.dataDir)) fs.accessSync(config.dataDir, fs.constants.R_OK | fs.constants.W_OK)
+      } catch {
+        return { status: 'unavailable', evidence: 'permission_denied', message: 'local data dir not writable' }
+      }
+      return { status: 'available', evidence: 'verified', message: 'local workspace and data dir accessible' }
+    },
+    gui: null,
+  })
   const handleMcp = createMcpHandler({
     jobRunner,
     jobStore,
@@ -38,6 +74,7 @@ function createDotStack(overrides = {}) {
     presetsFile: config.presetsFile,
     bridgeClient,
     magpieStateFile: config.magpieStateFile,
+    capabilityService,
   })
 
   // MCP HTTP Server: strictly serves /mcp for local MCP clients (blocks cross-origin browser CSRF & DNS rebinding)
@@ -136,7 +173,7 @@ function createDotStack(overrides = {}) {
   })
 
   const uiServer = config.uiEnabled
-    ? createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsStore, tokenStats })
+    ? createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsStore, tokenStats, capabilityService })
     : null
 
   async function start() {
@@ -184,6 +221,7 @@ function createDotStack(overrides = {}) {
     jobStore,
     bridgeClient,
     jobRunner,
+    capabilityService,
     mcpServer,
     uiServer,
     start,

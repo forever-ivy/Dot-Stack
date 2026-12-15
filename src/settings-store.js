@@ -1,6 +1,7 @@
 'use strict'
 
 const fs = require('node:fs')
+const path = require('node:path')
 const { VALID_EFFORTS, VALID_SETTING_EFFORTS, VALID_SYNTHESIS_EFFORTS, VALID_SETTING_MODES, VALID_STRATEGIES, atomicWriteJson } = require('./config')
 
 class SettingsStore {
@@ -127,6 +128,27 @@ class SettingsStore {
       }
       next.anti_downgrade_retry = patch.anti_downgrade_retry
     }
+    if (patch.allowed_roots !== undefined) {
+      if (patch.allowed_roots === null) {
+        next.allowed_roots = null
+      } else if (Array.isArray(patch.allowed_roots)) {
+        if (patch.allowed_roots.length > 32) {
+          throw new Error('allowed_roots supports at most 32 entries')
+        }
+        next.allowed_roots = patch.allowed_roots.map((entry) => {
+          if (typeof entry !== 'string' || entry.trim() === '') {
+            throw new Error('allowed_roots entries must be non-empty absolute paths')
+          }
+          const trimmed = entry.trim()
+          if (!path.isAbsolute(trimmed)) {
+            throw new Error(`allowed_roots entry must be an absolute path: ${trimmed}`)
+          }
+          return trimmed
+        })
+      } else {
+        throw new Error('allowed_roots must be null or an array of absolute directory paths')
+      }
+    }
     return next
   }
 
@@ -141,6 +163,19 @@ class SettingsStore {
     this.state = this._validatePatch(patch, this.state)
     this.save()
     return this.get()
+  }
+
+  getAllowedRoots() {
+    const list = this.state.allowed_roots
+    if (!Array.isArray(list) || list.length === 0) return null
+    return list.slice()
+  }
+
+  setAllowedRoots(roots) {
+    const patch = { allowed_roots: roots === null || roots === undefined ? null : (Array.isArray(roots) ? roots : [roots]) }
+    const next = this.update(patch)
+    const list = next.allowed_roots
+    return Array.isArray(list) && list.length > 0 ? list.slice() : null
   }
 
   reset() {

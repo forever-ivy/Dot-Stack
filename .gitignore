@@ -7,3 +7,4 @@ dot-jobs.json
 jobs.json
 settings.json
 cli-maps.json
+/dist/modules/

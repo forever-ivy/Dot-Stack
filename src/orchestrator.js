@@ -3,6 +3,8 @@
 const { VALID_EFFORTS, VALID_MODES, clampEffortToCap, effectiveTimeoutsForEffort, detectModelDowngrade } = require('./config')
 const { buildDiffsForChanges } = require('./diff')
 const { buildDeltaReadonlyPayload } = require('./context-packer')
+const { buildWriteScopeNotice, filterEditableChanges } = require('./write-scope')
+const { isRetriableFailure } = require('./native-routing')
 
 const VALID_STRATEGIES = ['auto', 'cloud', 'parallel', 'pipeline']
 
@@ -123,38 +125,6 @@ function buildCloudRolePackPrompt(overallPrompt, subagents = []) {
   ].join('\n').slice(0, 32000)
 }
 
-function buildWriteScopeNotice(editableSlotNames = [], readonlySlotNames = []) {
-  if (!Array.isArray(readonlySlotNames) || readonlySlotNames.length === 0) return ''
-  if (!Array.isArray(editableSlotNames) || editableSlotNames.length === 0) return ''
-  return [
-    '',
-    '[Workspace Write Scope]',
-    `Editable files (ONLY modify these): ${editableSlotNames.join(', ')}`,
-    `Read-only reference context (DO NOT modify or include in file changes): ${readonlySlotNames.join(', ')}`,
-  ].join('\n')
-}
-
-function filterEditableChanges(changes = [], editableSlotNames = [], readonlySlotNames = []) {
-  if (!Array.isArray(changes) || changes.length === 0) {
-    return { kept: [], ignoredReadonly: [] }
-  }
-  if (!Array.isArray(readonlySlotNames) || readonlySlotNames.length === 0) {
-    return { kept: changes, ignoredReadonly: [] }
-  }
-  const readonlySet = new Set(readonlySlotNames)
-  const editableSet = editableSlotNames.length > 0 ? new Set(editableSlotNames) : null
-  const kept = []
-  const ignoredReadonly = []
-  for (const ch of changes) {
-    if (readonlySet.has(ch.name) || (editableSet && !editableSet.has(ch.name))) {
-      ignoredReadonly.push(ch.name)
-    } else {
-      kept.push(ch)
-    }
-  }
-  return { kept, ignoredReadonly }
-}
-
 async function runSingleSubagent({
   bridgeClient,
   spec,
@@ -166,7 +136,7 @@ async function runSingleSubagent({
   signal,
   jobTimeoutMs,
   idleTimeoutMs,
-  antiDowngradeRetry = true,
+  antiDowngradeRetry = false,
   runWithStreamSlot,
   getHistoryRecap,
   onFollowupRecovered,
@@ -218,7 +188,7 @@ async function runSingleSubagent({
         },
       }))
     } catch (err) {
-      if (payload.followup && /上次任务不可用/.test(err?.message || '')) {
+      if (payload.followup && isRetriableFailure(err) && /上次任务不可用/.test(err?.message || '')) {
         const recap = getHistoryRecap ? getHistoryRecap(payload.followup, spec.slug) : ''
         const basePrompt = fallbackCleanPrompt || payload.prompt
         const recoveredPrompt = recap
@@ -392,7 +362,7 @@ async function executeLocalOrchestration({
   signal,
   jobTimeoutMs,
   idleTimeoutMs,
-  antiDowngradeRetry = true,
+  antiDowngradeRetry = false,
   runWithStreamSlot,
   getHistoryRecap,
   onFollowupRecovered,
@@ -657,7 +627,7 @@ async function executeLocalOrchestration({
       try {
         synthRaw = await invokeSynth(() => bridgeClient.delegateStream(synthPayload, { signal, jobTimeoutMs, idleTimeoutMs }))
       } catch (synthErr) {
-        if (synthPayload.followup && /上次任务不可用/.test(synthErr?.message || '')) {
+        if (synthPayload.followup && isRetriableFailure(synthErr) && /上次任务不可用/.test(synthErr?.message || '')) {
           delete synthPayload.followup
           synthRaw = await invokeSynth(() => bridgeClient.delegateStream(synthPayload, { signal, jobTimeoutMs, idleTimeoutMs }))
         } else {

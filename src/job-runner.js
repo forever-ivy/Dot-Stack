@@ -6,6 +6,7 @@ const { EventEmitter } = require('node:events')
 const { randomUUID } = require('node:crypto')
 const { atomicWriteJson, VALID_EFFORTS, VALID_MODES, VALID_STRATEGIES, clampEffortToCap, effectiveTimeoutsForEffort, detectModelDowngrade } = require('./config')
 const { buildDiffsForChanges } = require('./diff')
+const { preflightCloudChannel, classifyNativeError, isRetriableFailure } = require('./native-routing')
 const { decoratePromptForSubagentReplies, parseSubagentReplies } = require('./subagent-parser')
 const {
   inferSubagentCount,
@@ -22,9 +23,9 @@ const {
   shouldUseLocalOrchestrator,
   buildCloudRolePackPrompt,
   executeLocalOrchestration,
-  buildWriteScopeNotice,
-  filterEditableChanges,
 } = require('./orchestrator')
+const { buildWriteScopeNotice, filterEditableChanges } = require('./write-scope')
+const { assertAuthorizedWorkspaceRoot, assertAuthorizedTarget, resolveEffectiveAllowedRoots } = require('./allowed-roots')
 const {
   packWorkspaceContext,
   buildDeltaReadonlyPayload,
@@ -52,13 +53,14 @@ function finalizeStrandedAgents(agents, finalStatus, finishedAt) {
 }
 
 class JobRunner extends EventEmitter {
-  constructor({ bridgeClient, jobStore, settingsStore, presetsFile = null, dataDir = null, tokenStats = null }) {
+  constructor({ bridgeClient, jobStore, settingsStore, presetsFile = null, dataDir = null, tokenStats = null, nativeRouting = null }) {
     super()
     this.bridgeClient = bridgeClient
     this.jobStore = jobStore
     this.settingsStore = settingsStore
     this.presetsFile = presetsFile
     this.tokenStats = tokenStats
+    this.nativeRouting = nativeRouting
     this.mediaCacheFile = dataDir ? path.join(dataDir, 'media-cache.json') : null
     this.activeControllers = new Map()
     this.preparingCount = 0
@@ -406,6 +408,13 @@ class JobRunner extends EventEmitter {
   }
 
   async submit(rawArgs, { source = 'mcp' } = {}) {
+    // Channel check runs BEFORE packing and before any bridge dispatch: an unusable
+    // cloud channel must never cost a subagent spawn or a retry.
+    if (this.nativeRouting?.enabled) {
+      await preflightCloudChannel({
+        probe: this.nativeRouting.probe || (typeof this.bridgeClient?.checkHealth === 'function' ? () => this.bridgeClient.checkHealth() : null),
+      })
+    }
     // Pre-reserve concurrency slot BEFORE async packing / ffmpeg probes (prevents TOCTOU race)
     const preSettings = this.settingsStore.get()
     const inFlightBefore = this.jobStore.countRunning() + this.preparingCount
@@ -701,7 +710,7 @@ class JobRunner extends EventEmitter {
         )
       } catch (firstErr) {
         // Seamless recovery when upstream bridge rejects an expired/consumed followup chain
-        if (bridgePayload.followup && /上次任务不可用/.test(firstErr?.message || '')) {
+        if (bridgePayload.followup && isRetriableFailure(firstErr) && /上次任务不可用/.test(firstErr?.message || '')) {
           usedFullFallbackFiles = true
           const recap = buildLocalHistoryRecap(bridgePayload.followup, Object.values(this.jobStore.jobs || {}))
           const recoveredPrompt = recap
@@ -851,6 +860,7 @@ class JobRunner extends EventEmitter {
           status: 'error',
           agents: finalizeStrandedAgents(current.agents, 'error', finAt),
           error: err?.message || String(err),
+          error_code: classifyNativeError(err).code || null,
           finishedAt: finAt,
         })
         if (updated) this._emit('job_error', this.formatJob(updated))
@@ -892,6 +902,14 @@ class JobRunner extends EventEmitter {
     return path.join(this.jobStore.changesDir, `${jobId}.backup.json`)
   }
 
+  // Authorized-root gate shared by apply/revert. First write adopts the job's
+  // workspace root; afterwards the persisted set is authoritative.
+  _authorizedRoots(realRoot) {
+    const state = resolveEffectiveAllowedRoots(realRoot, this.settingsStore)
+    assertAuthorizedWorkspaceRoot(realRoot, state.allowedRoots)
+    return state.allowedRoots
+  }
+
   applyJob(jobId, { files: filterNames = null, dryRun = false, force = false } = {}) {
     const job = this.jobStore.get(jobId)
     if (!job) throw new Error(`Unknown job_id: ${jobId}`)
@@ -905,6 +923,7 @@ class JobRunner extends EventEmitter {
     }
 
     const realRoot = resolveWorkspaceRoot(job.workspaceRoot)
+    const allowedRoots = this._authorizedRoots(realRoot)
     const wantedSet = Array.isArray(filterNames) && filterNames.length > 0 ? new Set(filterNames) : null
     const selectedChanges = wantedSet
       ? allChanges.filter(ch => wantedSet.has(ch.name) || wantedSet.has(job.localFileMap[ch.name]?.relPath))
@@ -927,6 +946,7 @@ class JobRunner extends EventEmitter {
       }
       // Re-validate containment against symlink swaps or traversal
       const checked = resolveInsideWorkspace(realRoot, entry.absPath, { allowMissing: true })
+      assertAuthorizedTarget(realRoot, checked.absPath, allowedRoots)
       const existedOnDisk = fs.existsSync(checked.absPath)
       const currentDisk = existedOnDisk ? fs.readFileSync(checked.absPath, 'utf8') : null
       if (!force && existedOnDisk) {
@@ -1021,11 +1041,13 @@ class JobRunner extends EventEmitter {
     }
 
     const realRoot = resolveWorkspaceRoot(job.workspaceRoot)
+    const allowedRoots = this._authorizedRoots(realRoot)
     const conflicts = []
     const plan = []
 
     for (const entry of entries) {
       const checked = resolveInsideWorkspace(realRoot, entry.absPath, { allowMissing: true })
+      assertAuthorizedTarget(realRoot, checked.absPath, allowedRoots)
       if (!force) {
         if (!fs.existsSync(checked.absPath)) {
           conflicts.push(checked.relPath)
@@ -1282,6 +1304,7 @@ class JobRunner extends EventEmitter {
       followup: resultOut?.followup || null,
       result: resultOut,
       error: job.error || null,
+      error_code: job.error_code || null,
     }
   }
 

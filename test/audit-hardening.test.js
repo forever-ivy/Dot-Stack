@@ -495,6 +495,7 @@ test('Anti-Downgrade: recovers from tainted followup downgraded to gpt-5.6-luna,
     mcpPort: 0,
     uiEnabled: false,
     bridgePort,
+    antiDowngradeRetry: true,
     dataDir,
   })
   const { mcpPort } = await stack.start()

@@ -5,6 +5,8 @@ const { atomicWriteJson, EFFORT_RANK } = require('./config')
 
 const MAX_LEDGER_ENTRIES = 2500
 
+const { assignEntryAttribution, REASONS: ATTRIBUTION_REASONS } = require('./token-attribution')
+
 // Approximate OpenAI 5h rolling quota weight per effort tier for visual quota-pressure indicator
 const EFFORT_QUOTA_WEIGHT = {
   low: 0.5,
@@ -126,31 +128,64 @@ class TokenStatsEngine {
       } catch {}
     }
 
-    // Fallback: if isolated environment has completed jobs without upstream magpie entries, synthesize lightweight estimates
+    // Fallback: synthesize lightweight estimates for isolated environments,
+    // and stamp attribution metadata (concurrent_jobs / unattributable / reason)
+    // on both the deduped ledger entries and the per-job usage snapshot.
     if (this.jobStore) {
       const jobs = Object.values(this.jobStore.jobs || {})
       const allEntries = [...this.entries.values()]
+      const attribution = assignEntryAttribution({ entries: allEntries, jobs, now: Date.now() })
+
+      for (const [key, verdict] of attribution.perEntry) {
+        const entry = this.entries.get(key)
+        if (!entry) continue
+        if (verdict.reason === ATTRIBUTION_REASONS.NOT_DELEGATE) continue
+        entry.concurrent_jobs = verdict.concurrentJobs
+        entry.attribution_reason = verdict.reason
+        entry.unattributable = verdict.reason === ATTRIBUTION_REASONS.CONCURRENT
+        if (verdict.reason === ATTRIBUTION_REASONS.UNIQUE) {
+          if (entry.jobId !== verdict.jobId) {
+            entry.jobId = verdict.jobId
+            added = true
+          }
+        } else if (verdict.reason === ATTRIBUTION_REASONS.CONCURRENT) {
+          if (entry.jobId) {
+            entry.jobId = null
+            added = true
+          }
+        }
+      }
+
+      // Every entry the window matched, keyed by the job it fell inside, so the
+      // per-job snapshot keeps the historical tolerance-based totals.
+      const matchedByJob = new Map()
+      for (const [key, verdict] of attribution.perEntry) {
+        for (const jobId of verdict.matchedJobIds) {
+          if (!matchedByJob.has(jobId)) matchedByJob.set(jobId, [])
+          matchedByJob.get(jobId).push(key)
+        }
+      }
+
       for (const j of jobs) {
         if (!j || j.status === 'running' || !j.finishedAt) continue
-        const finTs = Date.parse(j.finishedAt) || 0
-        const startTs = Date.parse(j.startedAt || j.createdAt || '') || finTs
-        if (!finTs) continue
-
-        // Match upstream entries whose completion timestamp falls within [startTs - 2s, finTs + 5s]
-        const matched = allEntries.filter(e =>
-          e.channel === 'delegate' &&
-          e.ts >= (startTs - 2000) &&
-          e.ts <= (finTs + 5000)
-        )
-
-        if (matched.length > 0) {
-          for (const m of matched) {
-            if (!m.jobId) m.jobId = j.id
-          }
-          if (!j.tokenUsage) {
-            j.tokenUsage = summarizeJobEntries(matched)
-          }
+        const meta = attribution.jobAttribution.get(j.id) || null
+        const keys = matchedByJob.get(j.id) || []
+        const ambiguousEntries = keys.filter((key) => attribution.perEntry.get(key)?.reason === ATTRIBUTION_REASONS.CONCURRENT).length
+        j.attribution = {
+          concurrent_jobs: meta ? meta.concurrent_jobs : 0,
+          attributable: meta ? meta.attributable : false,
+          ambiguous_entries: ambiguousEntries,
+          unattributable: ambiguousEntries > 0 || (meta ? meta.concurrent_jobs > 0 : false),
+        }
+        if (keys.length > 0) {
+          // Ambiguous entries stay in the unattributable bucket: they are never
+          // summed into a single job token_usage, or two jobs would both claim
+          // the same upstream turn.
+          const uniqueKeys = keys.filter((key) => attribution.perEntry.get(key)?.reason !== ATTRIBUTION_REASONS.CONCURRENT)
+          j.tokenUsage = summarizeJobEntries(uniqueKeys.map((key) => this.entries.get(key)).filter(Boolean))
         } else if (j.status === 'done' && (!this.magpieStateFile || !fs.existsSync(this.magpieStateFile))) {
+          const finTs = Date.parse(j.finishedAt) || 0
+          const startTs = Date.parse(j.startedAt || j.createdAt || '') || finTs
           const estKey = `est|${j.id}`
           if (!this.entries.has(estKey)) {
             const inBytes = (j.packingReport?.total_bytes || 0) + Buffer.byteLength(j.prompt || '')
@@ -307,6 +342,18 @@ class TokenStatsEngine {
     }
     const byModel = [...modelMap.values()].sort((a, b) => b.totalTokens - a.totalTokens)
 
+    let unattributableTurns = 0
+    let unattributableTokens = 0
+    let concurrentJobsMax = 0
+    for (const e of filtered) {
+      if (e.unattributable) {
+        unattributableTurns++
+        unattributableTokens += e.totalTokens
+      }
+      const jobs = Number(e.concurrent_jobs) || 0
+      if (jobs > concurrentJobsMax) concurrentJobsMax = jobs
+    }
+
     const cacheHitRate = inputTokens > 0
       ? Math.round((cachedInputTokens / inputTokens) * 1000) / 10
       : 0
@@ -326,6 +373,9 @@ class TokenStatsEngine {
         visible_output_tokens: visibleOutputTokens,
         reasoning_tokens: reasoningTokens,
         cache_hit_rate: cacheHitRate,
+        concurrent_jobs: concurrentJobsMax,
+        unattributable_turns: unattributableTurns,
+        unattributable_tokens: unattributableTokens,
         delta_saved_kb: Math.round(deltaSavedKb * 10) / 10,
         delta_hits: deltaHits,
         delegate_tokens: delegateTokens,

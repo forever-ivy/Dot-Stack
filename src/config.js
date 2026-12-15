@@ -210,7 +210,8 @@ function loadConfig(overrides = {}) {
       default_strategy: VALID_STRATEGIES.includes(overrides.defaultStrategy || env.DOT_DEFAULT_STRATEGY) ? (overrides.defaultStrategy || env.DOT_DEFAULT_STRATEGY) : 'auto',
       default_preset: String(overrides.defaultPreset || env.DOT_DEFAULT_PRESET || 'auto').trim() || 'auto',
       synthesis_effort: normalizeSynthesisEffort(overrides.synthesisEffort || env.DOT_SYNTHESIS_EFFORT, 'none'),
-      anti_downgrade_retry: overrides.antiDowngradeRetry ?? parseBoolOpt(env.DOT_ANTI_DOWNGRADE_RETRY, true),
+      anti_downgrade_retry: overrides.antiDowngradeRetry ?? parseBoolOpt(env.DOT_ANTI_DOWNGRADE_RETRY, false),
+      allowed_roots: null,
     },
   }
   return config
