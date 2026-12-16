@@ -333,7 +333,7 @@ class CalpicoClient {
     baseUrl = CALPICO_BASE_URL,
     fetchImpl = globalThis.fetch,
     pollIntervalMs = 2200,
-    settleMs = 3500,
+    settleMs = 6500,
     inlineCharLimit = 22000,
   } = {}) {
     this.isCalpicoNative = true
@@ -344,6 +344,7 @@ class CalpicoClient {
     this.settleMs = settleMs
     this.inlineCharLimit = inlineCharLimit
     this.accountLocks = new Map()
+    this.uncleanRoomAt = new Map()
   }
 
   _headers(account, extra = {}) {
@@ -437,7 +438,7 @@ class CalpicoClient {
     form.append('file', new Blob([content], { type: 'text/plain;charset=utf-8' }), fileName)
 
     const ctl = new AbortController()
-    const timer = setTimeout(() => ctl.abort(new Error('File upload timed out')), 30000)
+    const timer = setTimeout(() => ctl.abort(new Error('File upload timed out')), 60000)
     const onParentAbort = () => ctl.abort()
     if (signal) signal.addEventListener('abort', onParentAbort, { once: true })
     try {
@@ -625,15 +626,33 @@ class CalpicoClient {
       return Array.isArray(d?.items) ? d.items : []
     }
 
+    // If a prior job on this room exited via timeout/cancel/error recently, drain any trailing orphan bubble first
+    const lastUnclean = this.uncleanRoomAt.get(roomId) || 0
+    if (lastUnclean > 0 && Date.now() - lastUnclean < 90000) {
+      const quietTargetMs = Math.max(this.settleMs, 8000)
+      const drainDeadline = Date.now() + 25000
+      while (Date.now() < drainDeadline) {
+        const probe = await listMessages(roomId, 4).catch(() => [])
+        const latestDot = probe
+          .filter(m => m && m.account_user_id !== userId)
+          .map(m => Date.parse(m.created_at || '') || 0)
+          .reduce((a, b) => Math.max(a, b), 0)
+        if (!latestDot || Date.now() - latestDot >= quietTargetMs) break
+        onEvent?.({ type: 'progress', text: '等待房间上一轮残余回复落定（防跨任务串台）…' })
+        await sleep(this.pollIntervalMs, signal)
+      }
+      this.uncleanRoomAt.delete(roomId)
+    }
+
     let beforeItems
     try {
-      beforeItems = await listMessages(roomId, 6)
+      beforeItems = await listMessages(roomId, 8)
     } catch (err) {
       if (err?.statusCode === 404 || err?.statusCode === 403) {
         const refreshed = await this._ensureIdentityAndRoom(account, { forceRefreshRoom: true, signal })
         userId = refreshed.userId
         roomId = refreshed.roomId
-        beforeItems = await listMessages(roomId, 6)
+        beforeItems = await listMessages(roomId, 8)
       } else {
         throw err
       }
@@ -657,10 +676,26 @@ class CalpicoClient {
       used_dictation: false,
     }
 
-    const sentMsg = await this._fetchJson(account, 'POST', `/messaging/rooms/${roomId}/messages`, {
-      body: postBody,
-      signal,
-    })
+    // Large CalpicoFile attachments can take 20–45s for server-side publication during POST /messages.
+    // Use a 90s timeout AND reconcile via `request_id` if POST times out after the server already accepted the message,
+    // so we NEVER release the room mutex while an accepted turn is running in the cloud!
+    let sentMsg = null
+    try {
+      sentMsg = await this._fetchJson(account, 'POST', `/messaging/rooms/${roomId}/messages`, {
+        body: postBody,
+        timeoutMs: 90000,
+        signal,
+      })
+    } catch (postErr) {
+      if (postErr?.code === 'ABORT_ERR') throw postErr
+      const recentAfterErr = await listMessages(roomId, 10).catch(() => [])
+      const matchedInRoom = recentAfterErr.find(m => m && m.request_id === requestId)
+      if (matchedInRoom) {
+        sentMsg = matchedInRoom
+      } else {
+        throw postErr
+      }
+    }
     if (sentMsg?.id) seenIds.add(sentMsg.id)
     const sentTs = String(sentMsg?.created_at || baselineTs)
 
@@ -692,131 +727,127 @@ class CalpicoClient {
     // Waiting merely for Phase 1 spawn ack must never block the room queue for 25 minutes
     const preAckLimitMs = Math.min(idleLimitMs, 210000)
 
-    while (true) {
-      const now = Date.now()
-      if (now - startedAt > hardLimitMs) {
-        const err = new Error(`Job exceeded hard timeout of ${Math.round(hardLimitMs / 1000)}s`)
-        err.code = 'HARD_TIMEOUT'
-        throw err
-      }
-      if (!sawPhase1Ack && (now - startedAt > preAckLimitMs)) {
-        const err = new Error(`Dot room did not confirm subagent spawn within ${Math.round(preAckLimitMs / 1000)}s`)
-        err.code = 'IDLE_TIMEOUT'
-        throw err
-      }
-      if (now - lastActivityAt > idleLimitMs) {
-        const err = new Error(`Job stalled: no Dot room reply for ${Math.round(idleLimitMs / 1000)}s`)
-        err.code = 'IDLE_TIMEOUT'
-        throw err
-      }
+    try {
+      while (true) {
+        const now = Date.now()
+        if (now - startedAt > hardLimitMs) {
+          const err = new Error(`Job exceeded hard timeout of ${Math.round(hardLimitMs / 1000)}s`)
+          err.code = 'HARD_TIMEOUT'
+          throw err
+        }
+        if (!sawPhase1Ack && (now - startedAt > preAckLimitMs)) {
+          const err = new Error(`Dot room did not confirm subagent spawn within ${Math.round(preAckLimitMs / 1000)}s`)
+          err.code = 'IDLE_TIMEOUT'
+          throw err
+        }
+        if (now - lastActivityAt > idleLimitMs) {
+          const err = new Error(`Job stalled: no Dot room reply for ${Math.round(idleLimitMs / 1000)}s`)
+          err.code = 'IDLE_TIMEOUT'
+          throw err
+        }
 
-      await sleep(this.pollIntervalMs, signal)
+        await sleep(this.pollIntervalMs, signal)
 
-      let items
-      try {
-        items = await listMessages(roomId, 16)
-      } catch (pollErr) {
-        if (pollErr?.code === 'ABORT_ERR') throw pollErr
-        continue
-      }
-
-      items.sort((a, b) => String(a?.created_at || '').localeCompare(String(b?.created_at || '')))
-
-      for (const m of items) {
-        if (!m || !m.id || seenIds.has(m.id)) continue
-        const createdAt = String(m.created_at || '')
-        if (createdAt < baselineTs && createdAt < sentTs) continue
-        seenIds.add(m.id)
-
-        if (m.account_user_id === userId) continue
-
-        lastActivityAt = Date.now()
-        const text = String(m.content?.text || '').trim()
-        if (!text && !m.elicitation) continue
-
-        // Phase 1 Subagent Ack ("会话模式：... 已开启子代理数量：N ...")
-        const ack = parseSubagentAck(text)
-        if (ack) {
-          sawPhase1Ack = true
-          observedSessionMode = ack.sessionMode || observedSessionMode
-          if (ack.isModeA) {
-            observedModeA = true
-            expectedSections = 1
-          } else if (cmd.isModeB && ack.count >= 2) {
-            expectedSections = ack.count
-          }
-          onEvent?.({
-            type: 'progress',
-            text: `Dot 已拉起 ${ack.count || cmd.count} 个子代理${ack.sessionMode ? `（${ack.sessionMode}）` : ''}`,
-          })
-          for (const ag of ack.agents) {
-            trackedAgents.set(ag.id, ag)
-            onEvent?.({ type: 'agent', agent: ag })
-          }
+        let items
+        try {
+          items = await listMessages(roomId, 16)
+        } catch (pollErr) {
+          if (pollErr?.code === 'ABORT_ERR') throw pollErr
           continue
         }
 
-        if (isComputerUsePrompt(m) && !warnedComputerUse) {
-          warnedComputerUse = true
-          onEvent?.({
-            type: 'progress',
-            text: '⚠️ Dot 正在请求桌面 Computer Use 操作确认，请在 ChatGPT 客户端确认或按 Esc',
-          })
-        }
+        items.sort((a, b) => String(a?.created_at || '').localeCompare(String(b?.created_at || '')))
 
-        // CRITICAL 3-STAGE GUARD:
-        // When `!` subagent mode is active, Dot often emits a short Phase 0 pre-spawn commentary bubble
-        // (e.g. "收到，这轮只做只读规划..." or "这轮按「人在 Chrome 里使用 Stardust」评审...")
-        // 15–40 seconds BEFORE Phase 1 ("已开启子代理数量：N") even arrives!
-        // Never treat pre-Phase-1 commentary as the final Phase 2 answer unless it already carries `### 子代理` or an explicit refusal.
-        if (cmd.isSubagentMode && !sawPhase1Ack) {
-          const isDirectBody = isDirectSubstantiveDeliverable(text)
-          const isRefusal = isExplicitSubagentRefusal(text)
-          if (isDirectBody) {
-            // Dot occasionally skips the Phase 1 ack bubble on continuation turns and directly outputs
-            // `<dot_edit>` code blocks or a full multi-paragraph deliverable — accept it immediately!
+        for (const m of items) {
+          if (!m || !m.id || seenIds.has(m.id)) continue
+          const createdAt = String(m.created_at || '')
+          if (createdAt < baselineTs && createdAt < sentTs) continue
+          seenIds.add(m.id)
+
+          if (m.account_user_id === userId) continue
+
+          lastActivityAt = Date.now()
+          const text = String(m.content?.text || '').trim()
+          if (!text && !m.elicitation) continue
+
+          // Phase 1 Subagent Ack ("会话模式：... 已开启子代理数量：N ...")
+          const ack = parseSubagentAck(text)
+          if (ack) {
             sawPhase1Ack = true
-            if (countDistinctSubagentSections(text) === 0) {
+            observedSessionMode = ack.sessionMode || observedSessionMode
+            if (ack.isModeA) {
               observedModeA = true
+              expectedSections = 1
+            } else if (cmd.isModeB && ack.count >= 2) {
+              expectedSections = ack.count
             }
-          } else if (isRefusal) {
-            sawExplicitRefusal = true
-            sawPhase1Ack = true
-          } else {
             onEvent?.({
               type: 'progress',
-              text: `Dot 准备中：${text.replace(/\s+/g, ' ').slice(0, 180)}`,
+              text: `Dot 已拉起 ${ack.count || cmd.count} 个子代理${ack.sessionMode ? `（${ack.sessionMode}）` : ''}`,
             })
+            for (const ag of ack.agents) {
+              trackedAgents.set(ag.id, ag)
+              onEvent?.({ type: 'agent', agent: ag })
+            }
             continue
           }
+
+          if (isComputerUsePrompt(m) && !warnedComputerUse) {
+            warnedComputerUse = true
+            onEvent?.({
+              type: 'progress',
+              text: '⚠️ Dot 正在请求桌面 Computer Use 操作确认，请在 ChatGPT 客户端确认或按 Esc',
+            })
+          }
+
+          if (cmd.isSubagentMode && !sawPhase1Ack) {
+            const isDirectBody = isDirectSubstantiveDeliverable(text)
+            const isRefusal = isExplicitSubagentRefusal(text)
+            if (isDirectBody) {
+              sawPhase1Ack = true
+              if (countDistinctSubagentSections(text) === 0) {
+                observedModeA = true
+              }
+            } else if (isRefusal) {
+              sawExplicitRefusal = true
+              sawPhase1Ack = true
+            } else {
+              onEvent?.({
+                type: 'progress',
+                text: `Dot 准备中：${text.replace(/\s+/g, ' ').slice(0, 180)}`,
+              })
+              continue
+            }
+          }
+
+          substantiveParts.push(text)
+          lastSubstantiveAt = Date.now()
         }
 
-        substantiveParts.push(text)
-        lastSubstantiveAt = Date.now()
-      }
+        if (substantiveParts.length > 0 && sawPhase1Ack) {
+          const joinedSoFar = substantiveParts.join('\n\n')
+          const seenSections = countDistinctSubagentSections(joinedSoFar)
+          const quietElapsed = Date.now() - lastSubstantiveAt
 
-      if (substantiveParts.length > 0 && sawPhase1Ack) {
-        const joinedSoFar = substantiveParts.join('\n\n')
-        const seenSections = countDistinctSubagentSections(joinedSoFar)
-        const quietElapsed = Date.now() - lastSubstantiveAt
-
-        if (cmd.isSubagentMode && !sawExplicitRefusal && !observedModeA && cmd.isModeB) {
-          // Mode B (!2..!6): wait until ALL N subagent sections have arrived!
-          // (Safety escape only if >60s quiet after partial substantive post-ack output in case Dot deviated from format)
-          const fallbackLongQuiet = Math.max(this.settleMs * 16, 45000)
-          if (seenSections >= expectedSections && quietElapsed >= this.settleMs) {
-            break
-          }
-          if (quietElapsed >= fallbackLongQuiet) {
-            break
-          }
-        } else {
-          // Mode A (1 main + 1 companion) or Direct chat (count=0) or Explicit refusal
-          if (quietElapsed >= this.settleMs) {
-            break
+          if (cmd.isSubagentMode && !sawExplicitRefusal && !observedModeA && cmd.isModeB) {
+            const fallbackLongQuiet = Math.max(this.settleMs * 16, 45000)
+            if (seenSections >= expectedSections && quietElapsed >= this.settleMs) {
+              break
+            }
+            if (quietElapsed >= fallbackLongQuiet) {
+              break
+            }
+          } else {
+            if (quietElapsed >= this.settleMs) {
+              break
+            }
           }
         }
       }
+    } catch (waitErr) {
+      // Mark room unclean so the next queued job drains any late orphan bubbles before starting
+      this.uncleanRoomAt.set(roomId, Date.now())
+      throw waitErr
     }
 
     const rawJoined = substantiveParts.join('\n\n').trim()
