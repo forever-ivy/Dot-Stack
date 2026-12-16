@@ -170,6 +170,7 @@ async function runSingleSubagent({
     effort: spec.effort,
     mode: spec.mode,
     files,
+    newSession: !followup,
     ...(Array.isArray(spec.editableSlotNames) && spec.editableSlotNames.length > 0
       ? { editableNames: spec.editableSlotNames }
       : {}),

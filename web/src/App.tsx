@@ -1407,6 +1407,7 @@ export function App() {
                 <div className="space-y-1">
                   <label className="text-[12px] text-[var(--muted-foreground)]">并发队列上限</label>
                   <input
+                    key={`conc-${settings.max_concurrency}`}
                     type="number"
                     min={1}
                     max={8}
@@ -1419,6 +1420,7 @@ export function App() {
                 <div className="space-y-1">
                   <label className="text-[12px] text-[var(--muted-foreground)]">总超时 (秒)</label>
                   <input
+                    key={`jto-${settings.job_timeout_ms}`}
                     type="number"
                     min={10}
                     max={3600}
@@ -1431,6 +1433,7 @@ export function App() {
                 <div className="space-y-1">
                   <label className="text-[12px] text-[var(--muted-foreground)]">房间等待超时 (秒)</label>
                   <input
+                    key={`ito-${settings.idle_timeout_ms}`}
                     type="number"
                     min={10}
                     max={3600}

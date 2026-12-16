@@ -243,6 +243,14 @@ function isDirectSubstantiveDeliverable(text) {
   return false
 }
 
+function isPostAckMidRunCommentary(text, { editMode = false } = {}) {
+  const s = String(text || '').trim()
+  if (!s || s.length >= 200) return false
+  if (isDirectSubstantiveDeliverable(s)) return false
+  if (editMode) return true
+  return /^(收到|目前只在|目前正在|正在准备|正在处理|稍等|我先|先在隔离工作区)/.test(s)
+}
+
 function isComputerUsePrompt(msg) {
   if (!msg) return false
   if (msg.elicitation) return true
@@ -257,46 +265,69 @@ function stripOuterFence(code) {
   return trimmed
 }
 
+function resolveAllowedSlotName(rawName, allowedSet) {
+  const trimmed = String(rawName || '').trim().replace(/^["'`]+|["'`]+$/g, '')
+  if (!trimmed) return ''
+  if (allowedSet.size === 0 || allowedSet.has(trimmed)) return trimmed
+  const cleanRel = trimmed.replace(/^\.?[\\/]+/, '')
+  if (allowedSet.has(cleanRel)) return cleanRel
+  const flatCandidate = cleanRel.replace(/[\\/]+/g, '__')
+  if (allowedSet.has(flatCandidate)) return flatCandidate
+  const bySuffix = [...allowedSet].find(
+    a => a === cleanRel || cleanRel.endsWith(`/${a}`) || a.endsWith(`__${flatCandidate}`)
+  )
+  if (bySuffix) return bySuffix
+  const base = cleanRel.split(/[\\/]/).pop()
+  if (base) {
+    const baseMatches = [...allowedSet].filter(a => a === base || a.endsWith(`__${base}`))
+    if (baseMatches.length === 1) return baseMatches[0]
+  }
+  return trimmed
+}
+
 function extractChangesFromReply(replyText, allowedNames = []) {
   const text = String(replyText || '')
   const allowedSet = new Set(Array.isArray(allowedNames) ? allowedNames : [])
   const changeMap = new Map()
   let cleanedSummary = text
 
-  // 1) Primary explicit tag: <dot_edit name="filename">...</dot_edit>
-  const tagRe = /<dot_edit\s+(?:name|path|file)=["']([^"']+)["']\s*>([\s\S]*?)<\/dot_edit>/gi
+  // 1) Primary explicit tag: <dot_edit name="filename">...</dot_edit> (supports quoted or unquoted attributes)
+  const tagRe = /<dot_edit\s+(?:name|path|file)=(?:"([^"]+)"|'([^']+)'|([^\s>]+))\s*>([\s\S]*?)<\/dot_edit>/gi
   for (const m of text.matchAll(tagRe)) {
-    const rawName = m[1].trim()
-    const matchName = allowedSet.has(rawName)
-      ? rawName
-      : [...allowedSet].find(a => a === rawName || rawName.endsWith(`/${a}`))
-    const targetName = matchName || rawName
+    const rawName = (m[1] || m[2] || m[3] || '').trim()
+    const targetName = resolveAllowedSlotName(rawName, allowedSet)
     if (allowedSet.size === 0 || allowedSet.has(targetName)) {
-      let body = stripOuterFence(m[2])
+      let body = stripOuterFence(m[4])
       if (body && !body.endsWith('\n')) body += '\n'
       changeMap.set(targetName, body)
     }
   }
 
   if (changeMap.size > 0) {
-    cleanedSummary = cleanedSummary.replace(tagRe, (_full, rawName) => {
-      return `\n> 已输出修改快照：\`${String(rawName).trim()}\`\n`
+    cleanedSummary = cleanedSummary.replace(tagRe, (_full, q1, q2, q3) => {
+      const label = String(q1 || q2 || q3 || '').trim()
+      return `\n> 已输出修改快照：\`${label}\`\n`
     }).trim()
   }
 
-  // 2) Fallback: fenced code block explicitly labeled with allowed filename
+  // 2) Fallback: fenced code block explicitly labeled with allowed filename (`### File: a.js`, ```js file=a.js, ```js:a.js, or ```js a.js)
   if (changeMap.size === 0 && allowedSet.size > 0) {
     for (const allowedName of allowedSet) {
-      const escaped = allowedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const blockRe = new RegExp(
-        `(?:###?\\s*(?:File|文件)?\\s*[:：]?\\s*\`?${escaped}\`?\\s*\\r?\\n\\s*\`\`\`[^\\n]*\\r?\\n([\\s\\S]*?)\\r?\\n\`\`\`|\`\`\`[^\\n]*(?:file|name|path|title)\\s*[=:]\\s*["']?${escaped}["']?[^\\n]*\\r?\\n([\\s\\S]*?)\\r?\\n\`\`\`)`,
-        'i'
-      )
-      const hit = text.match(blockRe)
-      if (hit) {
-        let body = (hit[1] !== undefined ? hit[1] : hit[2]) || ''
-        if (body && !body.endsWith('\n')) body += '\n'
-        changeMap.set(allowedName, body)
+      const variants = [allowedName]
+      if (allowedName.includes('__')) variants.push(allowedName.replace(/__/g, '/'))
+      for (const variant of variants) {
+        const escaped = variant.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const blockRe = new RegExp(
+          `(?:###?\\s*(?:File|文件)?\\s*[:：]?\\s*\`?${escaped}\`?\\s*\\r?\\n\\s*\`\`\`[^\\n]*\\r?\\n([\\s\\S]*?)\\r?\\n\`\`\`|\`\`\`[A-Za-z0-9_-]*(?:[:\\s]+|(?:[^\\n]*(?:file|name|path|title)\\s*[=:]\\s*))["'\`]?${escaped}["'\`]?[^\\n]*\\r?\\n([\\s\\S]*?)\\r?\\n\`\`\`)`,
+          'i'
+        )
+        const hit = text.match(blockRe)
+        if (hit) {
+          let body = (hit[1] !== undefined ? hit[1] : hit[2]) || ''
+          if (body && !body.endsWith('\n')) body += '\n'
+          changeMap.set(allowedName, body)
+          break
+        }
       }
     }
   }
@@ -599,6 +630,7 @@ class CalpicoClient {
       rawPrompt,
     })
 
+    const requestId = crypto.randomUUID()
     const writeContract = editMode ? buildWriteInstruction(editableNames) : ''
     const filesText = formatFilesBlock(files)
     const coreBody = `${cmd.body}${writeContract}`
@@ -609,11 +641,12 @@ class CalpicoClient {
       if ((messageText.length + filesText.length + 4) <= this.inlineCharLimit) {
         messageText = `${messageText}\n\n${filesText}`
       } else {
-        onEvent?.({ type: 'progress', text: `工作区上下文较大 (${(Buffer.byteLength(filesText) / 1024).toFixed(1)} KB)，正在作为房间附件上传…` })
-        const fileId = await this._uploadRoomAttachment(account, roomId, 'workspace_context.txt', filesText, { signal })
+        const attachmentName = `workspace_${requestId.slice(0, 8)}.txt`
+        onEvent?.({ type: 'progress', text: `工作区上下文较大 (${(Buffer.byteLength(filesText) / 1024).toFixed(1)} KB)，正在作为房间附件 (${attachmentName}) 上传…` })
+        const fileId = await this._uploadRoomAttachment(account, roomId, attachmentName, filesText, { signal })
         if (fileId) {
           attachmentIds.push(fileId)
-          messageText = `${messageText}\n\n(Refer to the attached workspace_context.txt snapshot for full file contents.)`
+          messageText = `${messageText}\n\n(Refer ONLY to the newly attached ${attachmentName} snapshot for current workspace file contents.)`
         } else {
           const remain = Math.max(2000, 30000 - messageText.length)
           messageText = `${messageText}\n\n${filesText.slice(0, remain)}`
@@ -664,7 +697,6 @@ class CalpicoClient {
       return t > max ? t : max
     }, '1970-01-01T00:00:00Z')
 
-    const requestId = crypto.randomUUID()
     const postBody = {
       content: {
         text: messageText,
@@ -720,6 +752,7 @@ class CalpicoClient {
     let observedModeA = !cmd.isModeB && cmd.isSubagentMode
     const trackedAgents = new Map()
     const substantiveParts = []
+    let lastMidRunNote = null
     let warnedComputerUse = false
 
     const hardLimitMs = Math.max(10000, Number(jobTimeoutMs) || 900000)
@@ -761,7 +794,12 @@ class CalpicoClient {
         for (const m of items) {
           if (!m || !m.id || seenIds.has(m.id)) continue
           const createdAt = String(m.created_at || '')
-          if (createdAt < baselineTs && createdAt < sentTs) continue
+          // Strict lower-bound timestamp filter: no reply can ever be older than our own sentMsg!
+          if (sentMsg?.created_at) {
+            if (createdAt < sentTs) continue
+          } else if (createdAt <= baselineTs) {
+            continue
+          }
           seenIds.add(m.id)
 
           if (m.account_user_id === userId) continue
@@ -820,8 +858,28 @@ class CalpicoClient {
             }
           }
 
+          // Post-Ack mid-run narration guard (e.g. "目前只在隔离工作区准备交付文件..." while subagent is still coding in sandbox)
+          if (cmd.isSubagentMode && sawPhase1Ack && substantiveParts.length === 0 && isPostAckMidRunCommentary(text, { editMode })) {
+            lastMidRunNote = { text, at: Date.now() }
+            onEvent?.({
+              type: 'progress',
+              text: `Dot 执行中：${text.replace(/\s+/g, ' ').slice(0, 180)}`,
+            })
+            continue
+          }
+
           substantiveParts.push(text)
           lastSubstantiveAt = Date.now()
+        }
+
+        if (substantiveParts.length === 0 && lastMidRunNote && sawPhase1Ack) {
+          const midFallbackMs = this.settleMs >= 1000
+            ? Math.max(this.settleMs * 6, 35000)
+            : this.settleMs * 3
+          if (Date.now() - lastMidRunNote.at >= midFallbackMs) {
+            substantiveParts.push(lastMidRunNote.text)
+            break
+          }
         }
 
         if (substantiveParts.length > 0 && sawPhase1Ack) {

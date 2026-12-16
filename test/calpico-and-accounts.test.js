@@ -160,6 +160,13 @@ test('Calpico unit parsers: parseSubagentAck & extractChangesFromReply', () => {
   assert.equal(changes[0].content, 'module.exports = { add: (a, b) => a + b }\n')
   assert.ok(!cleanedSummary.includes('<dot_edit'))
   assert.ok(cleanedSummary.includes('已输出修改快照'))
+
+  // Duplicate-basename flattened slots (`client__index.html`) must match `<dot_edit name="client/index.html">`
+  const nestedEdit = '<dot_edit path=client/index.html>\n<h1>Client</h1>\n</dot_edit>'
+  const nestedParsed = extractChangesFromReply(nestedEdit, ['client__index.html', 'admin__index.html'])
+  assert.equal(nestedParsed.changes.length, 1)
+  assert.equal(nestedParsed.changes[0].name, 'client__index.html')
+  assert.equal(nestedParsed.changes[0].content, '<h1>Client</h1>\n')
 })
 
 test('Computer Use inspector detects native SkyComputerUseService + exec-server and account alignment', () => {
@@ -460,6 +467,186 @@ test('End-to-end Calpico Native Room (Channel B) + Auto Account Switch + Two-Pha
     assert.equal(pinRes.status, 200)
     assert.equal(pinRes.json.state.selection_mode, 'pinned')
     assert.equal(pinRes.json.state.active_account.email, 'alpha@example.com')
+  } finally {
+    await stack.stop()
+    await new Promise(r => mockCalpico.close(r))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('Single-room multi-project interleaving guard + post-Ack mid-run narration guard', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dot-calpico-interleave-'))
+  const dataDir = path.join(tmpDir, 'data')
+  const projA = path.join(tmpDir, 'projA')
+  const projB = path.join(tmpDir, 'projB')
+  fs.mkdirSync(dataDir, { recursive: true })
+  fs.mkdirSync(projA, { recursive: true })
+  fs.mkdirSync(projB, { recursive: true })
+  fs.writeFileSync(path.join(projA, 'app.js'), 'const v = 1\n', 'utf8')
+  fs.writeFileSync(path.join(projA, 'ref.txt'), 'REFERENCE_BODY_ALPHA_'.repeat(32) + '\n', 'utf8')
+  fs.writeFileSync(path.join(projB, 'script.md'), '# Video Plan\n', 'utf8')
+
+  const codexAuthPath = path.join(tmpDir, 'auth.json')
+  const tok = makeTestJwt({ email: 'solo@example.com', accountId: 'acc-solo', userId: 'user-solo' })
+  fs.writeFileSync(codexAuthPath, JSON.stringify({ tokens: { access_token: tok, account_id: 'acc-solo' } }), 'utf8')
+
+  const postedTexts = []
+  const roomMessages = []
+  const mockCalpico = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1')
+    if (url.pathname === '/me') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      return res.end(JSON.stringify({ id: 'user-solo', email: 'solo@example.com' }))
+    }
+    if (url.pathname === '/wham/usage') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      return res.end(JSON.stringify({ rate_limit: { primary_window: { used_percent: 5 }, secondary_window: { used_percent: 12 } } }))
+    }
+    if (url.pathname === '/messaging/rooms') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      return res.end(JSON.stringify({ items: [{ id: 'room_solo', name: 'dot', type: 'DM' }] }))
+    }
+    if (url.pathname === '/messaging/rooms/room_solo/messages') {
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        return res.end(JSON.stringify({ items: roomMessages.slice(-16) }))
+      }
+      if (req.method === 'POST') {
+        let raw = ''
+        req.setEncoding('utf8')
+        req.on('data', c => { raw += c })
+        req.on('end', () => {
+          const body = JSON.parse(raw)
+          const text = body.content.text
+          postedTexts.push(text)
+          const idx = postedTexts.length
+          const uMsg = {
+            id: `u_${idx}_${Date.now()}`,
+            request_id: body.request_id,
+            created_at: new Date().toISOString(),
+            account_user_id: 'user-solo',
+            content: body.content,
+          }
+          roomMessages.push(uMsg)
+
+          setTimeout(() => {
+            roomMessages.push({
+              id: `ack_${idx}_${Date.now()}`,
+              created_at: new Date().toISOString(),
+              account_user_id: 'calpico-dot',
+              content: {
+                text: '会话模式：新会话\n已开启子代理数量：2\n- 子代理 1（主任务）：模型=GPT-6.3 Astra｜推理程度=High\n- 子代理 2（陪跑任务）：模型=GPT-6.3 Astra｜推理程度=Low',
+              },
+            })
+          }, 10)
+
+          // On turn 4 (workspace_write), emit a post-Ack mid-run narration BEFORE the real <dot_edit>
+          if (text.includes('<dot_edit')) {
+            setTimeout(() => {
+              roomMessages.push({
+                id: `mid_${idx}_${Date.now()}`,
+                created_at: new Date().toISOString(),
+                account_user_id: 'calpico-dot',
+                content: { text: '目前只在隔离工作区准备交付文件，你的本地仓库没有被改动。' },
+              })
+            }, 30)
+            setTimeout(() => {
+              roomMessages.push({
+                id: `fin_${idx}_${Date.now()}`,
+                created_at: new Date().toISOString(),
+                account_user_id: 'calpico-dot',
+                content: { text: '---\n已完成修改。\n<dot_edit name="app.js">\nconst v = 2\n</dot_edit>' },
+              })
+            }, 130)
+          } else {
+            setTimeout(() => {
+              roomMessages.push({
+                id: `fin_${idx}_${Date.now()}`,
+                created_at: new Date().toISOString(),
+                account_user_id: 'calpico-dot',
+                content: { text: `---\nCompleted turn #${idx}` },
+              })
+            }, 40)
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(uMsg))
+        })
+        return
+      }
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise(r => mockCalpico.listen(0, '127.0.0.1', r))
+  const stack = createDotStack({
+    skipDotEnv: true,
+    mcpPort: 0,
+    uiEnabled: false,
+    dataDir,
+    codexAuthFile: codexAuthPath,
+    calpicoBaseUrl: `http://127.0.0.1:${mockCalpico.address().port}`,
+    defaultEffort: 'high',
+    calpicoOptions: { pollIntervalMs: 20, settleMs: 35 },
+  })
+  const { mcpPort } = await stack.start()
+
+  try {
+    // Turn 1: Project A initial turn -> must start with `!nh`
+    const t1 = await mcpCall(mcpPort, 'dot_delegate_async', {
+      prompt: '审查 Project A 架构',
+      workspace_root: projA,
+      readonly_paths: ['ref.txt'],
+      count: 1,
+      session: 'proj-a',
+      wait_seconds: 10,
+    })
+    assert.equal(t1.data.status, 'done')
+    assert.match(postedTexts[0], /^!nh /)
+
+    // Turn 2: Project A immediate follow-up -> must use `!h` (continuation!) and deduplicate ref.txt
+    const t2 = await mcpCall(mcpPort, 'dot_delegate_async', {
+      prompt: '继续看 Project A 的细节',
+      workspace_root: projA,
+      readonly_paths: ['ref.txt'],
+      count: 1,
+      session: 'proj-a',
+      wait_seconds: 10,
+    })
+    assert.equal(t2.data.status, 'done')
+    assert.match(postedTexts[1], /^!h /)
+    assert.ok(!postedTexts[1].includes('REFERENCE_BODY_ALPHA'), 'Unchanged readonly file should be deduped on adjacent continuation')
+
+    // Turn 3: Project B interleaves in the same room -> must NOT continue Project A (`!nh`, NOT `!h`)!
+    const t3 = await mcpCall(mcpPort, 'dot_delegate_async', {
+      prompt: '策划 Project B 视频脚本',
+      workspace_root: projB,
+      readonly_paths: ['script.md'],
+      count: 1,
+      session: 'proj-b',
+      wait_seconds: 10,
+    })
+    assert.equal(t3.data.status, 'done')
+    assert.match(postedTexts[2], /^!nh /)
+
+    // Turn 4: Project A comes back after Project B overwrote the room's main subagent slot:
+    // Must automatically switch to `!nh` + re-send full `REFERENCE_BODY_ALPHA` + wait past mid-run commentary for `<dot_edit>`!
+    const t4 = await mcpCall(mcpPort, 'dot_delegate_async', {
+      prompt: '现在把 app.js 的 v 改成 2',
+      workspace_root: projA,
+      editable_paths: ['app.js'],
+      readonly_paths: ['ref.txt'],
+      count: 1,
+      mode: 'workspace_write',
+      session: 'proj-a',
+      wait_seconds: 10,
+    })
+    assert.equal(t4.data.status, 'done')
+    assert.match(postedTexts[3], /^!nh /)
+    assert.ok(postedTexts[3].includes('REFERENCE_BODY_ALPHA'), 'Full readonly context must be re-sent after another project interleaved in room')
+    assert.equal(t4.data.result.diffs.length, 1)
+    assert.equal(t4.data.result.diffs[0].name, 'app.js')
   } finally {
     await stack.stop()
     await new Promise(r => mockCalpico.close(r))

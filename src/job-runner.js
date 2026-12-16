@@ -268,8 +268,42 @@ class JobRunner extends EventEmitter {
         }
       }
     }
-    const parentRoleFollowups = (!quarantinedRecapAnchor && parentJob?.result?.role_followups) || null
+    const isCalpicoNative = Boolean(this.bridgeClient?.isCalpicoNative)
+    let parentRoleFollowups = (!quarantinedRecapAnchor && parentJob?.result?.role_followups) || null
     let parentSentHashes = null
+
+    // Single-room continuity guard for Calpico Native Room:
+    // Each Dot DM room only holds ONE active main subagent slot ("当前主子代理").
+    // If another project/task ran in the same room AFTER `parentJob`, Dot's active main subagent
+    // now belongs to that other task — sending bare `!` would cross-talk into the wrong project AND lose deduped files!
+    let calpicoNewSession = Boolean(forceNewSession)
+    if (isCalpicoNative) {
+      if (!parentJob || forceNewSession || quarantinedRecapAnchor) {
+        calpicoNewSession = true
+      } else {
+        const roomToken = parentJob.result?.followup || null
+        const latestInSameRoom = allJobs
+          .filter(j => {
+            if (!j || j.status !== 'done') return false
+            if ((j.args?.count ?? 1) < 1) return false // count=0 direct chat does not overwrite active main subagent
+            if (roomToken && j.result?.followup) return j.result.followup === roomToken
+            return Boolean(j.result?.dot_header && j.result.dot_header !== 'direct')
+          })
+          .sort((a, b) => (Date.parse(b.finishedAt || b.createdAt || '') || 0) - (Date.parse(a.finishedAt || a.createdAt || '') || 0))[0]
+
+        if (latestInSameRoom && latestInSameRoom.id !== parentJob.id) {
+          // Another task overwrote the room's single main subagent slot: force `!n` + full files + local history recap!
+          followup = undefined
+          quarantinedRecapAnchor = `job:${parentJob.id}`
+          parentRoleFollowups = null
+          matchedSessionReason = 'room_interleaved_clean_recap'
+          calpicoNewSession = true
+        } else {
+          calpicoNewSession = false
+        }
+      }
+    }
+
     if (!quarantinedRecapAnchor && parentJob) {
       if (parentJob.sentFileHashes && typeof parentJob.sentFileHashes === 'object') {
         parentSentHashes = parentJob.sentFileHashes
@@ -389,6 +423,7 @@ class JobRunner extends EventEmitter {
       synthesisEffort,
       session,
       forceNewSession,
+      calpicoNewSession,
       matchedSessionReason,
       workspaceRoot: packed.workspaceRoot,
       localFileMap: packed.localFileMap,
@@ -675,7 +710,7 @@ class JobRunner extends EventEmitter {
       mode: norm.mode,
       files: delta.files,
       editableNames: norm.editableSlotNames,
-      newSession: Boolean(norm.forceNewSession),
+      newSession: isCalpicoNative ? Boolean(norm.calpicoNewSession) : Boolean(norm.forceNewSession),
     }
     if (norm.followup) bridgePayload.followup = norm.followup
     let usedFullFallbackFiles = false

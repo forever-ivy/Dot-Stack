@@ -224,6 +224,7 @@ class AccountManager extends EventEmitter {
       selectionMode: 'auto', // 'auto' | 'pinned'
       pinnedAccountId: null,
       activeAccountId: null,
+      legacyImported: false,
       accounts: {},
     }
     this._load()
@@ -254,6 +255,7 @@ class AccountManager extends EventEmitter {
         this.state.selectionMode = parsed.selectionMode === 'pinned' ? 'pinned' : 'auto'
         this.state.pinnedAccountId = parsed.pinnedAccountId || null
         this.state.activeAccountId = parsed.activeAccountId || null
+        this.state.legacyImported = Boolean(parsed.legacyImported)
         if (parsed.accounts && typeof parsed.accounts === 'object') {
           this.state.accounts = { ...parsed.accounts }
         }
@@ -269,6 +271,7 @@ class AccountManager extends EventEmitter {
   }
 
   _importLegacyMagpieOnce() {
+    if (this.state.legacyImported) return
     if (!this.legacyMagpieFile || !fs.existsSync(this.legacyMagpieFile)) return
     try {
       const parsed = JSON.parse(fs.readFileSync(this.legacyMagpieFile, 'utf8'))
@@ -283,6 +286,7 @@ class AccountManager extends EventEmitter {
         userId: up.userId || '',
         expires: up.expires || 0,
       }), 'magpie-import')
+      this.state.legacyImported = true
       if (!this.state.accounts[cred.id]) {
         const now = new Date().toISOString()
         this.state.accounts[cred.id] = {
@@ -294,8 +298,8 @@ class AccountManager extends EventEmitter {
           updatedAt: now,
         }
         this._recomputeActive()
-        this._save()
       }
+      this._save()
     } catch {}
   }
 
