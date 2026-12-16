@@ -230,6 +230,19 @@ function isExplicitSubagentRefusal(text) {
   return /(不具备.*并行.*子代理|无法开启子代理|不能开启子代理|当前环境不支持子代理)/i.test(s)
 }
 
+function isDirectSubstantiveDeliverable(text) {
+  const s = String(text || '').trim()
+  if (!s) return false
+  if (countDistinctSubagentSections(s) > 0) return true
+  if (/<dot_edit\b/i.test(s)) return true
+  if (/^\s*---[ \t]*\r?\n/.test(s)) return true
+  if (/```[\s\S]{20,}```/.test(s)) return true
+  if (/(?:^|\r?\n)#{1,4}[ \t]+\S/.test(s)) return true
+  if (/\|[-:\s]{3,}\|/.test(s)) return true
+  if (s.length >= 240) return true
+  return false
+}
+
 function isComputerUsePrompt(msg) {
   if (!msg) return false
   if (msg.elicitation) return true
@@ -676,12 +689,19 @@ class CalpicoClient {
 
     const hardLimitMs = Math.max(10000, Number(jobTimeoutMs) || 900000)
     const idleLimitMs = Math.max(8000, Number(idleTimeoutMs) || 600000)
+    // Waiting merely for Phase 1 spawn ack must never block the room queue for 25 minutes
+    const preAckLimitMs = Math.min(idleLimitMs, 210000)
 
     while (true) {
       const now = Date.now()
       if (now - startedAt > hardLimitMs) {
         const err = new Error(`Job exceeded hard timeout of ${Math.round(hardLimitMs / 1000)}s`)
         err.code = 'HARD_TIMEOUT'
+        throw err
+      }
+      if (!sawPhase1Ack && (now - startedAt > preAckLimitMs)) {
+        const err = new Error(`Dot room did not confirm subagent spawn within ${Math.round(preAckLimitMs / 1000)}s`)
+        err.code = 'IDLE_TIMEOUT'
         throw err
       }
       if (now - lastActivityAt > idleLimitMs) {
@@ -750,10 +770,15 @@ class CalpicoClient {
         // 15–40 seconds BEFORE Phase 1 ("已开启子代理数量：N") even arrives!
         // Never treat pre-Phase-1 commentary as the final Phase 2 answer unless it already carries `### 子代理` or an explicit refusal.
         if (cmd.isSubagentMode && !sawPhase1Ack) {
-          const hasDirectSections = countDistinctSubagentSections(text) > 0
+          const isDirectBody = isDirectSubstantiveDeliverable(text)
           const isRefusal = isExplicitSubagentRefusal(text)
-          if (hasDirectSections) {
+          if (isDirectBody) {
+            // Dot occasionally skips the Phase 1 ack bubble on continuation turns and directly outputs
+            // `<dot_edit>` code blocks or a full multi-paragraph deliverable — accept it immediately!
             sawPhase1Ack = true
+            if (countDistinctSubagentSections(text) === 0) {
+              observedModeA = true
+            }
           } else if (isRefusal) {
             sawExplicitRefusal = true
             sawPhase1Ack = true
@@ -881,6 +906,7 @@ module.exports = {
   parseExplicitBangHeader,
   buildDotCommandHeader,
   parseSubagentAck,
+  isDirectSubstantiveDeliverable,
   extractChangesFromReply,
   buildWriteInstruction,
 }

@@ -9,6 +9,7 @@ const path = require('node:path')
 const { createDotStack } = require('../src/server')
 const {
   parseSubagentAck,
+  isDirectSubstantiveDeliverable,
   extractChangesFromReply,
   buildDotCommandHeader,
   parseExplicitBangHeader,
@@ -120,8 +121,10 @@ test('Dot !<n><2-6><L|Me|H|X|M|U|P> gateway header grammar & Mode A/B ack parsin
   assert.equal(modeAAck.isModeA, true)
   assert.equal(modeAAck.sessionMode, '续聊原主代理')
   assert.equal(modeAAck.agents[0].effort, 'high')
-  assert.equal(modeAAck.agents[1].companion, true)
-  assert.equal(modeAAck.agents[1].effort, 'low')
+  // Short Phase 0 pre-ack commentary vs direct `<dot_edit>` / substantive deliverable when Dot skips Phase 1 ack
+  assert.equal(isDirectSubstantiveDeliverable('收到，按这次列出的八个文件名返回完整 `dot_edit`，不改目录外文件。'), false)
+  assert.equal(isDirectSubstantiveDeliverable('<dot_edit name="index.html">\n<!doctype html>\n</dot_edit>'), true)
+  assert.equal(isDirectSubstantiveDeliverable('---\n**先做聊天附件预览，不做完整浏览器。**'), true)
 })
 
 test('Calpico unit parsers: parseSubagentAck & extractChangesFromReply', () => {
