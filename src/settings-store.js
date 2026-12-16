@@ -46,8 +46,8 @@ class SettingsStore {
         next.default_count = 'auto'
       } else {
         const c = Number(patch.default_count)
-        if (!Number.isInteger(c) || c < 1 || c > 4) {
-          throw new Error('default_count must be "auto" or an integer between 1 and 4')
+        if (!Number.isInteger(c) || c < 0 || c > 6) {
+          throw new Error('default_count must be "auto" or an integer between 0 and 6')
         }
         next.default_count = c
       }

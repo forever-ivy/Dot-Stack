@@ -1,6 +1,6 @@
 'use strict'
 
-const CN_NUM = { '一': 1, '二': 2, '两': 2, '三': 3, '四': 4 }
+const CN_NUM = { '零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6 }
 
 const EDIT_INTENT_RE = /(修改|改动|改一下|修复|修一下|重构|重写|实现|加上|新增|删除|替换|补齐|优化代码|write|edit|modify|fix|refactor|implement|patch|update\s+the\s+code)/i
 const REVIEW_INTENT_RE = /(审查|评估|评价|检查|看看|还有问题吗|分析|对比|总结|review|audit|evaluate|check|analyze|inspect|compare|summarize)/i
@@ -33,27 +33,31 @@ function isGenericPath(pathOrName) {
 function inferSubagentCount(prompt, callerCount) {
   const text = String(prompt || '')
 
-  // 1) Explicit count request in user prompt (e.g. "开两个子代理", "派 3 个子代理", "4 subagents")
-  const explicit = text.match(/(?:开|派|用|启|启动|拉起|分|让|拆成|拆为|使用|run|spawn|use|start)?\s*([1-4一二两三四])\s*(?:个|路|位|名)?\s*(?:子代理|子\s*agent|代理|sub-?agents?|agents?|角色|视角|分支)/i)
+  // 1) Explicit count request in user prompt (e.g. "开两个子代理", "派 3 个子代理", "6 subagents", "!5 ...")
+  const bangLead = text.match(/^[!！](?:n)?([2-6])(?:me|l|h|x|m|u|p)?(?=\s|$)/i)
+  if (bangLead) {
+    return Number(bangLead[1])
+  }
+  const explicit = text.match(/(?:开|派|用|启|启动|拉起|分|让|拆成|拆为|使用|run|spawn|use|start)?\s*([1-6一二两三四五六])\s*(?:个|路|位|名)?\s*(?:子代理|子\s*agent|代理|sub-?agents?|agents?|角色|视角|分支|主力)/i)
   if (explicit) {
     const raw = explicit[1]
     const n = CN_NUM[raw] || Number(raw)
-    if (n >= 1 && n <= 4) return n
+    if (n >= 1 && n <= 6) return n
   }
 
-  // 2) Caller explicitly specified a valid integer count (1..4)
+  // 2) Caller explicitly specified a valid integer count (0..6; 0 = direct chat without !)
   if (callerCount !== undefined && callerCount !== null) {
     const c = Number(callerCount)
-    if (Number.isInteger(c) && c >= 1 && c <= 4) return c
+    if (Number.isInteger(c) && c >= 0 && c <= 6) return c
   }
 
   // 3) Detect numbered sub-tasks (e.g. "1: ... 2: ..." or "1. ... 2. ...")
   const numbered = new Set()
-  for (const m of text.matchAll(/(?:^|[\s，,。；;])([1-4])\s*[:：.、)）]\s*\S/g)) {
+  for (const m of text.matchAll(/(?:^|[\s，,。；;])([1-6])\s*[:：.、)）]\s*\S/g)) {
     numbered.add(Number(m[1]))
   }
   if (numbered.size >= 2) {
-    return Math.min(4, Math.max(2, numbered.size))
+    return Math.min(6, Math.max(2, numbered.size))
   }
 
   return 2

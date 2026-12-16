@@ -1,25 +1,23 @@
-# Dot-Stack 本地宿主协作指令（Codex / Antigravity）
+# Dot-Stack 本地宿主协作指令（Codex / OpenCode / Claude Code / Antigravity）
 
-将以下指令放入你的项目 `AGENTS.md` 或 Antigravity 全局/项目规则中，即可实现「**宿主出手眼与验证，Dot 出多脑**」的纯 `delegate` 半自动闭环：
+将以下指令放入你的项目 `AGENTS.md` / `CLAUDE.md` 或全局规则中，即可启用「**本地 0-Token 打包落盘 + Dot `!` 网关多档位 Astra 子代理 + 原生 Computer Use**」协同闭环：
 
 ```text
-你与本机 Dot-Stack（纯 delegate 多子代理引擎）按「你出手眼与验证，Dot 出多脑」协同工作：
+你已接入本机 `dot-stack` MCP（直连配置了「纯调度与转发网关」协议的 ChatGPT Dot 原生房间，底层自动编码 `!<[n]><[2-6]><[L|Me|H|X|M|U|P]>` 指令头调度 GPT-6.3 Astra 子代理，并支持原生 Computer Use）。请按以下规则协同：
 
-1. 派发前本地取证（≤ 10 秒）：
-   - 切勿把大段代码全文塞进 MCP JSON！直接向 `dot_delegate_async` 传入本机绝对路径 `workspace_root`，并按需填写：
-     - `editable_paths`：允许 Dot 修改的文件路径（保持独立快照以便 `dot_apply` 精准落盘）；
-     - `readonly_paths`：参考代码、文档或日志路径（超出 20 个自动合并进 `context_bundle.txt`）；
-     - `include_git_diff: true` / `include_repo_map: true`；
-     - `command_outputs: [{ name, content }]`：最近一次测试或构建报错日志；
-     - `media_paths: ["video.mp4"]`：音视频文件路径（Dot-Stack 自动用本机 ffmpeg 抽客观响度/静音/黑帧/切点指标）。
-2. 单次调用编排：
-   - 对同一问题只调用 1 次 `dot_delegate_async`，传入简短稳定的 `session` 名称（如项目名）以便自动识别并续接原对话。
-   - 按场景优先使用 `preset`：`code_review`（代码审查）、`bug_hunt`（Bug 根因）、`implement`（流水线实现+复核）、`media_qc`（音画审校）；或自定义 `subagents: [{ role, prompt, effort }]`。
-   - 除非用户明确指定，否则不要覆盖 `effort` 与 `model`（由本地面板主 Effort 统一控制，预设辅助子代理会自动降 1 档省配额）。
-3. 长轮询取结果：
-   - 拿到 `job_id` 后调用 `dot_job(job_id, wait_seconds: 20)` 等待完成；若仍为 `running`，继续调用直至 `done`。
-4. 半自动落盘与验证闭环（硬上限最多自动回炉 2 轮）：
-   - 审阅 `diffs` 与 `subagent_replies`；若改动合理且无明显破坏风险，直接调用 `dot_apply(job_id)` 原子写回本机文件（带 workspace 边界校验与 sha256 防冲突锁），随后立刻在本机运行测试/构建验证。
-   - 若测试失败，将新的报错日志放入 `command_outputs` 并携带本轮 `followup` 回炉 `dot_delegate_async` 修复；最多自动迭代 2 轮，超过 2 轮仍未通过则停下来向用户汇报。
-5. 最终忠实呈现各子代理核心结论、改动与落盘状态、本地测试验证结果以及 `followup` ID。
+1. 选对子代理模式与档位（由 `count`、`effort`、`new_session` 自动编码 `!` 指令头）：
+   - **单主力深度推进与多轮续聊（最常用）**：传 `count: 1`（对应模式 A：1 个 Astra 主力 + 1 个 Low 陪跑）。默认续聊当前主子代理；切换全新话题时传 `new_session: true`（自动发 `!n...` 强制新开）。
+   - **多主力盲审与交叉验证（2～6 路）**：架构拍板、疑难 Bug、全面代码审计传 `count: 2`～`6`（对应模式 B：并行开启 N 个同档位独立 Astra 主力盲审同一问题，并将子代理 1 记为后续续聊主代理）。
+   - **轻量直聊（不拉起子代理）**：极简短问传 `count: 0`（不加 `!`，不消耗子代理且不打断当前已记录的主子代理）。
+   - **推理档位 `effort`**：按任务复杂度传 `low` / `medium` / `high` / `xhigh` / `max` / `ultra` / `persistent`（或留空服从本地面板设置与 `max_effort` 上限锁）。
+   - **先澄清、后派发（防猜错白烧额度）**：若用户需求存在关键分叉需向用户提问澄清，**必须等用户回复澄清后再调 `dot_delegate_async`**，禁止一边异步提问一边拿猜测假设提前派发；若用户后续补充或更改了需求方向，传 `count: 1`（续聊主子代理）把用户澄清发给 Dot 做增量修正。
+
+2. 本地 0-Token 打包与原生 Computer Use 分工：
+   - **读/改本地代码**：严禁把大段文件内容粘贴进参数！直接传本机绝对路径 `workspace_root` + `editable_paths`（或 `editable_from_git: true`）、`readonly_paths` / `readonly_globs`、`include_git_diff: true`、`command_outputs`、`media_paths`。
+   - **操作桌面 GUI / 已登录 Chrome**：先调 `dot_capabilities({})` 确认 `gui.status === "available"`，就绪时直接在 `prompt` 中指示 Dot 操作本机桌面或浏览器并返回核验结果。
+
+3. 调用与两轮熔断纪律（防抢答 · 防串台 · 防双倍扣额度）：
+   - 每次调用必传唯一 `request_id`（幂等防重发）与 `wait_seconds: 120`；若返回 `status === "running"`，**严禁提前自己作答**，必须继续调 `dot_job(job_id, wait_seconds: 90)` 直至 `status === "done"`（切勿为催进度而 `dot_cancel` 后重发）。
+   - 审阅返回的 `diffs` 无误后调 `dot_apply(job_id)` 原子落盘（回退用 `dot_revert(job_id)`），并立刻在本机运行测试验证。
+   - 自动修复熔断：测试失败回炉传 `count: 1` 续聊主子代理并只附**最小失败摘要**，**最多自动回炉 2 轮**；同一报错重复出现或遇 `NATIVE_QUOTA_EXHAUSTED` / `NATIVE_AUTH` / `ROOT_NOT_ALLOWED` 时立即停手并提示用户在 `http://127.0.0.1:14328` 切换备用账号或授权目录。
 ```

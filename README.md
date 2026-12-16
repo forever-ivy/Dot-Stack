@@ -1,35 +1,32 @@
 # Dot-Stack
 
-专为本机 **Codex / Antigravity** 打造的零依赖 **ChatGPT Dot 纯 `delegate` 多子代理协作引擎**（宿主出手眼与测试验证，Dot 出多脑）：
+专为本机 **Codex / Antigravity** 打造的零外部依赖 **ChatGPT Dot 原生房间多子代理协作引擎**（内嵌 Calpico 原生房间通道，彻底脱离 Magpie / 14326 外部插件）：
 
-- **纯本机 MCP 服务（`127.0.0.1:14327/mcp`，8 个工具：7 个核心 + `dot_capabilities`）**：支持传入 `workspace_root` + `editable_paths` / `readonly_paths` / `include_git_diff` / `include_repo_map` / `media_paths`（本机 `ffmpeg` 音画探针），自动分层打包突破 20 文件限制，返回精简 Unified Diff 并支持 **`dot_apply` 原子落盘**（带 workspace 边界校验与 `sha256` 防冲突锁）；
-- **本地编排调度与 4 套内置预设**：支持 `code_review` / `bug_hunt` / `implement`（流水线）/ `media_qc` 及 `~/.dot-stack/presets.json` 自定义，辅助子代理自动相对面板主 `Effort` 降 1 档省 5h 订阅额度；
-- **Stitch 黑白极简控制面板（`http://127.0.0.1:14328/`）**：自动跟随系统深/浅色、原生适配右边栏、支持 GFM Markdown 表格渲染、打包摘要与一键落盘；
-- **零外部依赖**：基于 Node.js >= 20 原生模块，无需 `npm install` 即可直接运行与测试。
+- **内嵌 Calpico 原生房间通道（零 Magpie 依赖）**：直连 `chatgpt.com/backend-api/messaging/rooms`，原生支持 `!N` 拉起并行 `GPT-6.3 Astra` 子代理，修复两阶段等待早退丢结果与跨账号房间 404 问题，内置同账号房间串行防串台互斥锁与大文件 `CalpicoFile` 附件上传；
+- **自动账号识别与 Web 多账号配额中心**：实时监测 `~/.codex/auth.json` 换号自动跟随并归档至本地 `0600` 多账号池，在 Web 端查看各号实时 **5h / 7d 官方额度条与重置倒计时**、一键切换/固定账号或手动导入备用凭据；
+- **原生 Computer Use 状态联动**：自动检测本机 `ChatGPT.app` 远程执行隧道（`exec-server`）与 `SkyComputerUseService` 及账号对齐状态，桌面 GUI 交互走官方前台 TCC 权限，批量代码读写走本地沙箱打包落盘；
+- **纯本机 MCP 服务（`127.0.0.1:14327/mcp`，8 个工具）**：支持 `workspace_root` 本机 0-Token 直读打包、`media_paths` `ffmpeg` 音画探针、`request_id` 幂等防双扣、精简 Unified Diff 回传以及带 `allowed_roots` + `sha256` 锁的 `dot_apply` / `dot_revert` 原子落盘回滚；
+- **React + shadcn/ui 控制面板（`http://127.0.0.1:14328/`）**：任务实时分栏卡片、账号与实时额度中心、`allowed_roots` 目录白名单管理与 Token 统计看板。
 
 ---
 
 ## 1. 架构总览
 
 ```text
-ChatGPT 官方 App / 远程 MCP 客户端
-  ↓ Tailscale Funnel (仅映射 :14327)
-127.0.0.1:14327   ── MCP 异步代理（仅放行 POST /mcp，7 个核心工具 + 能力探测）
-127.0.0.1:14328   ── 本地 Web 控制面板（同进程双端口隔离，仅限本机访问）
-  ↑
-本机浏览器 / bin/dot-cli.js（本地文件打包、watch、安全 apply）
+本机 Codex / Antigravity / bin/dot-cli.js
   ↓
-127.0.0.1:14326   ── chatgpt-dot-bridge（POST /api/ui/delegate NDJSON 实时流）
-  ↓
-codex-cloud-backend.chatgpt.com/grpc
+127.0.0.1:14327   ── MCP 异步服务（仅放行 POST /mcp，8 个工具，request_id 幂等 + 本地 0-Token 打包）
+127.0.0.1:14328   ── 本地 Web 控制面板（任务流 / 多账号与 5h·7d 实时配额 / allowed_roots / Token 统计）
+  ↓ 内嵌 CalpicoClient + AccountManager（自动监听 ~/.codex/auth.json）
+chatgpt.com/backend-api/messaging/rooms + wham/usage
+  ↺ （桌面 ChatGPT.app 在线且同号时）原生连通 SkyComputerUseService 桌面控制
 ```
 
 ## 2. 快速开始
 
 ### 前置条件
 1. 本机已安装 **Node.js >= 20**；
-2. 本机已启动 `chatgpt-dot-bridge`（默认监听 `127.0.0.1:14326`，例如通过 magpie 的 `codex-aeon` 插件）并完成上游账号登录；
-3. （可选，如需在手机 / ChatGPT 官方 App 远程调用）已安装并登录 **Tailscale**。
+2. 本机已在 Codex CLI 或 ChatGPT 客户端登录（存在 `~/.codex/auth.json`），或启动后在 `http://127.0.0.1:14328`「账号」页粘贴凭据导入（**无需安装 Magpie**）。
 
 ### 启动服务
 

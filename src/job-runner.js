@@ -177,8 +177,8 @@ class JobRunner extends EventEmitter {
     } else {
       count = rawArgs.count !== undefined ? Number(rawArgs.count) : Number(settings.default_count)
     }
-    if (!Number.isInteger(count) || count < 1 || count > 4) {
-      throw new Error('count must be an integer between 1 and 4')
+    if (!Number.isInteger(count) || count < 0 || count > 6) {
+      throw new Error('count must be an integer between 0 and 6')
     }
 
     // Mode: panel default is workspace_write (Diff) — safe fallback to readonly when no editable files are attached
@@ -388,6 +388,7 @@ class JobRunner extends EventEmitter {
       synthesize,
       synthesisEffort,
       session,
+      forceNewSession,
       matchedSessionReason,
       workspaceRoot: packed.workspaceRoot,
       localFileMap: packed.localFileMap,
@@ -408,6 +409,17 @@ class JobRunner extends EventEmitter {
   }
 
   async submit(rawArgs, { source = 'mcp' } = {}) {
+    // Idempotency guard: prevent duplicate spawns when caller retries with the same request_id
+    const requestId = typeof rawArgs?.request_id === 'string' && rawArgs.request_id.trim()
+      ? rawArgs.request_id.trim().slice(0, 120)
+      : null
+    if (requestId) {
+      const existing = Object.values(this.jobStore.jobs || {}).find(j => j?.args?.requestId === requestId)
+      if (existing) {
+        return this.jobStore.get(existing.id) || existing
+      }
+    }
+
     // Channel check runs BEFORE packing and before any bridge dispatch: an unusable
     // cloud channel must never cost a subagent spawn or a retry.
     if (this.nativeRouting?.enabled) {
@@ -468,6 +480,7 @@ class JobRunner extends EventEmitter {
           strategy: norm.strategy,
           subagentsMeta: norm.subagents ? norm.subagents.map(s => ({ role: s.role, effort: s.effort, mode: s.mode })) : null,
           mode: norm.mode,
+          requestId,
           session: norm.session,
           matchedSessionReason: norm.matchedSessionReason,
           followup: norm.followup || null,
@@ -578,7 +591,10 @@ class JobRunner extends EventEmitter {
           lastEventAt: new Date().toISOString(),
           finishedAt: new Date().toISOString(),
         })
-        if (updated) this._emit('job_done', this.formatJob(updated))
+        if (updated) {
+          this.tokenStats?.recordCompletedJob?.(updated)
+          this._emit('job_done', this.formatJob(updated))
+        }
       } catch (err) {
         const current = this.jobStore.get(jobId)
         if (!current) return
@@ -599,6 +615,7 @@ class JobRunner extends EventEmitter {
             agents: finalizeStrandedAgents(current.agents, 'error', finAt),
             ...(partial ? { result: partial } : {}),
             error: err?.message || String(err),
+            error_code: classifyNativeError(err).code || null,
             finishedAt: finAt,
           })
           if (updated) this._emit('job_error', this.formatJob(updated))
@@ -609,9 +626,10 @@ class JobRunner extends EventEmitter {
       return
     }
 
-    // Branch B: Standard single-session cloud delegation (also packs homogeneous subagent roles into 1 single cloud call to save 50% quota)
+    // Branch B: Standard single-session cloud delegation (or pure verbatim Dot gateway in Calpico Native Room)
+    const isCalpicoNative = Boolean(this.bridgeClient?.isCalpicoNative)
     const rolePackedPrompt = (norm.subagents && norm.subagents.length > 0)
-      ? buildCloudRolePackPrompt(norm.prompt, norm.subagents)
+      ? buildCloudRolePackPrompt(norm.prompt, norm.subagents, { verbatimGateway: isCalpicoNative })
       : norm.prompt
     const quarantinePrefix = norm.quarantinedRecapAnchor
       ? buildLocalHistoryRecap(norm.quarantinedRecapAnchor, Object.values(this.jobStore.jobs || {}))
@@ -625,8 +643,11 @@ class JobRunner extends EventEmitter {
     const scopedPrompt = scopeNotice
       ? `${baseBranchBPrompt}\n${scopeNotice}`.slice(0, 32000)
       : baseBranchBPrompt
+    // In Calpico Native Room, Dot is a pure verbatim gateway that already outputs `### 子代理 1..N` (Mode B)
+    // or `---\n<main>` (Mode A); never inject coordinator-only `### [Subagent: ...]` hints into verbatim subagent input!
+    const shouldDecoratePrompt = isCalpicoNative ? false : norm.structuredReplies
     const fullThreadPrompt = decoratePromptForSubagentReplies(scopedPrompt, {
-      enabled: norm.structuredReplies,
+      enabled: shouldDecoratePrompt,
       count: norm.count,
     })
 
@@ -641,7 +662,7 @@ class JobRunner extends EventEmitter {
 
     const bridgePrompt = delta.dedupedNames.length > 0
       ? decoratePromptForSubagentReplies(`${scopedPrompt}\n${delta.cacheNotice}`.slice(0, 32000), {
-          enabled: norm.structuredReplies,
+          enabled: shouldDecoratePrompt,
           count: norm.count,
         })
       : fullThreadPrompt
@@ -653,6 +674,8 @@ class JobRunner extends EventEmitter {
       effort: norm.appliedEffort,
       mode: norm.mode,
       files: delta.files,
+      editableNames: norm.editableSlotNames,
+      newSession: Boolean(norm.forceNewSession),
     }
     if (norm.followup) bridgePayload.followup = norm.followup
     let usedFullFallbackFiles = false
@@ -806,12 +829,19 @@ class JobRunner extends EventEmitter {
         ? buildDiffsForChanges(norm.files, filteredChanges.kept)
         : []
 
-      const parsedReplies = parseSubagentReplies(rawResult.summary || '', finalAgents)
+      const parsedReplies = Array.isArray(rawResult.subagent_replies) && rawResult.subagent_replies.length > 0
+        ? {
+            subagent_replies: rawResult.subagent_replies,
+            consolidated_summary: rawResult.consolidated_summary || rawResult.summary || '',
+          }
+        : parseSubagentReplies(rawResult.summary || '', finalAgents)
 
       const enrichedResult = {
         summary: rawResult.summary || '',
         consolidated_summary: parsedReplies.consolidated_summary,
         subagent_replies: parsedReplies.subagent_replies,
+        ...(rawResult.dot_header ? { dot_header: rawResult.dot_header } : {}),
+        ...(rawResult.session_mode ? { session_mode: rawResult.session_mode } : {}),
         changes: filteredChanges.kept,
         ignored_readonly_changes: filteredChanges.ignoredReadonly.length ? filteredChanges.ignoredReadonly : undefined,
         diffs,
@@ -841,7 +871,10 @@ class JobRunner extends EventEmitter {
         lastEventAt: new Date().toISOString(),
         finishedAt: new Date().toISOString(),
       })
-      if (updated) this._emit('job_done', this.formatJob(updated))
+      if (updated) {
+        this.tokenStats?.recordCompletedJob?.(updated)
+        this._emit('job_done', this.formatJob(updated))
+      }
     } catch (err) {
       const current = this.jobStore.get(jobId)
       if (!current) return
@@ -871,7 +904,7 @@ class JobRunner extends EventEmitter {
   }
 
   waitForJob(jobId, waitSeconds = 0) {
-    const clampedSec = Math.min(60, Math.max(0, Number(waitSeconds) || 0))
+    const clampedSec = Math.min(180, Math.max(0, Number(waitSeconds) || 0))
     const job = this.jobStore.get(jobId)
     if (!job || job.status !== 'running' || clampedSec <= 0) {
       return Promise.resolve(job)

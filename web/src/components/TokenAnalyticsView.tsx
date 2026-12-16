@@ -63,6 +63,9 @@ export interface AnalyticsPayload {
     visible_output_tokens: number
     reasoning_tokens: number
     cache_hit_rate: number
+    concurrent_jobs?: number
+    unattributable_turns?: number
+    unattributable_tokens?: number
     delta_saved_kb: number
     delta_hits: number
     delegate_tokens: number
@@ -319,17 +322,26 @@ export function TokenAnalyticsView({
   onWindowChange,
   onRefresh,
   loading,
+  liveQuota5h,
+  liveQuota7d,
+  activeEmail,
 }: {
   stats: AnalyticsPayload | null
   windowKey: '5h' | '24h' | '7d' | 'all'
   onWindowChange: (w: '5h' | '24h' | '7d' | 'all') => void
   onRefresh: () => void
   loading: boolean
+  liveQuota5h?: number | null
+  liveQuota7d?: number | null
+  activeEmail?: string | null
 }) {
   const k = stats?.kpis
   const r5 = stats?.rolling_5h
 
-  const loadPct = Math.min(100, Math.round(((r5?.weighted_load || 0) / 65) * 100))
+  const loadPct =
+    liveQuota5h !== undefined && liveQuota5h !== null
+      ? Math.min(100, Math.max(0, liveQuota5h))
+      : Math.min(100, Math.round(((r5?.weighted_load || 0) / 65) * 100))
 
   const visibleOut = k?.visible_output_tokens ?? Math.max(0, (k?.output_tokens || 0) - (k?.reasoning_tokens || 0))
   const donutSegments = [
@@ -406,18 +418,34 @@ export function TokenAnalyticsView({
 
         <Card className="p-4 flex flex-col justify-between gap-2">
           <div className="flex items-center justify-between text-[var(--muted-foreground)]">
-            <span className="text-[13px] font-medium">5h 窗口热度</span>
+            <span className="text-[13px] font-medium">
+              {liveQuota5h !== undefined && liveQuota5h !== null ? '当前号官方额度' : '5h 窗口热度'}
+            </span>
             <Activity className="h-4 w-4" />
           </div>
           <div className="space-y-1.5">
             <div className="flex items-baseline justify-between">
-              <span className="font-mono text-[22px] font-semibold tabular-nums tracking-tight">
-                {r5?.turns || 0}{' '}
-                <span className="text-[12.5px] font-normal text-[var(--muted-foreground)]">轮</span>
-              </span>
-              <span className="font-mono text-[12px] text-[var(--muted-foreground)]">
-                权重 {r5?.weighted_load || 0}
-              </span>
+              {liveQuota5h !== undefined && liveQuota5h !== null ? (
+                <>
+                  <span className="font-mono text-[22px] font-semibold tabular-nums tracking-tight">
+                    {liveQuota5h}%{' '}
+                    <span className="text-[12px] font-normal text-[var(--muted-foreground)]">5h</span>
+                  </span>
+                  <span className="font-mono text-[12px] text-[var(--muted-foreground)]">
+                    7d {liveQuota7d ?? '-'}%
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="font-mono text-[22px] font-semibold tabular-nums tracking-tight">
+                    {r5?.turns || 0}{' '}
+                    <span className="text-[12.5px] font-normal text-[var(--muted-foreground)]">轮</span>
+                  </span>
+                  <span className="font-mono text-[12px] text-[var(--muted-foreground)]">
+                    权重 {r5?.weighted_load || 0}
+                  </span>
+                </>
+              )}
             </div>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--secondary)]">
               <div
@@ -428,6 +456,11 @@ export function TokenAnalyticsView({
                 }}
               />
             </div>
+            {activeEmail && (
+              <div className="truncate font-mono text-[11px] text-[var(--muted-foreground)]">
+                {activeEmail}
+              </div>
+            )}
           </div>
         </Card>
 

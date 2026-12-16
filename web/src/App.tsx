@@ -19,13 +19,17 @@ import {
 } from '@/components/ui/dialog'
 import { MarkdownView } from '@/components/MarkdownView'
 import { TokenAnalyticsView, type AnalyticsPayload } from '@/components/TokenAnalyticsView'
+import {
+  AccountsView,
+  type AccountsState,
+  type ComputerUseState,
+} from '@/components/AccountsView'
 import { cn, formatCompactNumber } from '@/lib/utils'
 import {
   PanelLeft,
   Copy,
   Check,
   RotateCcw,
-  Plus,
   Trash2,
   Archive,
   ArchiveRestore,
@@ -33,6 +37,8 @@ import {
   Paperclip,
   BarChart3,
   Layers,
+  Users,
+  Monitor,
 } from 'lucide-react'
 
 interface SubagentReply {
@@ -93,6 +99,7 @@ interface JobDetail {
   matched_session_reason?: string | null
   parent_followup?: string | null
   followup?: string | null
+  workspace_root?: string | null
   can_apply?: boolean
   can_revert?: boolean
   applied?: { at: string; files: string[] } | null
@@ -124,8 +131,11 @@ interface JobDetail {
     subagent_replies?: SubagentReply[]
     diffs?: DiffItem[]
     reused_role_chains?: number
+    dot_header?: string
+    session_mode?: string
   } | null
   error?: string | null
+  error_code?: string | null
 }
 
 interface JobSummary {
@@ -187,8 +197,11 @@ export function App() {
   const [batchSelectedIds, setBatchSelectedIds] = useState<Set<string>>(new Set())
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
   const [selectedJob, setSelectedJob] = useState<JobDetail | null>(null)
+  const [accountsState, setAccountsState] = useState<AccountsState | null>(null)
+  const [computerUse, setComputerUse] = useState<ComputerUseState | null>(null)
+  const [blockedRootPath, setBlockedRootPath] = useState<string | null>(null)
 
-  const [activeView, setActiveView] = useState<'tasks' | 'analytics'>('tasks')
+  const [activeView, setActiveView] = useState<'tasks' | 'accounts' | 'analytics'>('tasks')
   const [statsWindow, setStatsWindow] = useState<'5h' | '24h' | '7d' | 'all'>('24h')
   const [stats, setStats] = useState<AnalyticsPayload | null>(null)
   const [statsLoading, setStatsLoading] = useState(false)
@@ -209,12 +222,12 @@ export function App() {
 
   // Debug form state
   const [dbgPrompt, setDbgPrompt] = useState('')
+  const [dbgPreset, setDbgPreset] = useState('auto')
+  const [dbgWorkspaceRoot, setDbgWorkspaceRoot] = useState('')
   const [dbgCount, setDbgCount] = useState('auto')
   const [dbgEffort, setDbgEffort] = useState('__default__')
-  const [dbgMode, setDbgMode] = useState('workspace_write')
-  const [dbgStrategy, setDbgStrategy] = useState('auto')
-  const [dbgModel, setDbgModel] = useState('gpt-6.3-astra')
-  const [dbgSubagents, setDbgSubagents] = useState<{ role: string; effort: string; prompt: string }[]>([])
+  const [dbgNewSession, setDbgNewSession] = useState(false)
+  const [dbgMode, setDbgMode] = useState('readonly')
   const [dbgFiles, setDbgFiles] = useState<{ name: string; content: string }[]>([])
   const [submitting, setSubmitting] = useState(false)
   const [applying, setApplying] = useState(false)
@@ -251,7 +264,9 @@ export function App() {
     const data = await api('/api/state')
     setSys(data)
     setSettings(data.settings)
-    if (data.settings?.default_model) setDbgModel(data.settings.default_model)
+    if (data.accounts) setAccountsState(data.accounts)
+    if (data.computer_use) setComputerUse(data.computer_use)
+    return data
   }, [])
 
   const loadJobs = useCallback(async () => {
@@ -310,13 +325,24 @@ export function App() {
   // Initial load + SSE live stream with coalesced refresh
   useEffect(() => {
     ;(async () => {
-      await loadState()
+      const st = await loadState()
       const list = await loadJobs()
       const firstActive = list.find(j => !j.archived) || list[0]
       if (firstActive) {
         await selectJob(firstActive.job_id)
       }
       loadStats('24h')
+      // Fetch live 5h/7d official quota in background if active account has no recent snapshot
+      if (st?.accounts?.active_account && !st.accounts.active_account.quota) {
+        api<{ state: AccountsState }>('/api/accounts/quota', {
+          method: 'POST',
+          body: JSON.stringify({ all: true }),
+        })
+          .then(r => {
+            if (r?.state) setAccountsState(r.state)
+          })
+          .catch(() => {})
+      }
     })().catch(err => showToast(err.message))
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -382,6 +408,12 @@ export function App() {
     es.addEventListener('settings_updated', (e: MessageEvent) => {
       try {
         setSettings(JSON.parse(e.data))
+      } catch {}
+    })
+
+    es.addEventListener('accounts_updated', (e: MessageEvent) => {
+      try {
+        setAccountsState(JSON.parse(e.data))
       } catch {}
     })
 
@@ -477,6 +509,7 @@ export function App() {
   const handleApply = async () => {
     if (!selectedJobId) return
     setApplying(true)
+    setBlockedRootPath(null)
     try {
       const res = await api<{ applied: any[] }>(`/api/jobs/${encodeURIComponent(selectedJobId)}/apply`, {
         method: 'POST',
@@ -485,9 +518,89 @@ export function App() {
       showToast(`已落盘 ${res.applied.length} 个文件`)
       await selectJob(selectedJobId)
     } catch (err: any) {
+      if (/not authorized|ROOT_NOT_ALLOWED/i.test(String(err.message)) && selectedJob?.workspace_root) {
+        setBlockedRootPath(selectedJob.workspace_root)
+      }
       showToast(err.message)
     } finally {
       setApplying(false)
+    }
+  }
+
+  const handleAuthorizeAndApply = async () => {
+    if (!blockedRootPath || !selectedJobId) return
+    const current = Array.isArray(settings?.allowed_roots) ? settings.allowed_roots : []
+    const nextRoots = current.includes(blockedRootPath) ? current : [...current, blockedRootPath]
+    await patchSettings({ allowed_roots: nextRoots })
+    setBlockedRootPath(null)
+    await handleApply()
+  }
+
+  const handleSyncLocalAccount = async () => {
+    try {
+      const res = await api<{ state: AccountsState }>('/api/accounts/sync', {
+        method: 'POST',
+        body: '{}',
+      })
+      if (res.state) setAccountsState(res.state)
+      await loadState()
+      showToast('已同步本机 Codex 账号')
+    } catch (err: any) {
+      showToast(err.message)
+    }
+  }
+
+  const handleSelectAccount = async (mode: 'auto' | 'pinned', accountId?: string) => {
+    try {
+      const res = await api<{ state: AccountsState }>('/api/accounts/select', {
+        method: 'POST',
+        body: JSON.stringify({ mode, account_id: accountId || null }),
+      })
+      if (res.state) setAccountsState(res.state)
+      await loadState()
+      showToast(mode === 'auto' ? '已恢复自动跟随本机账号' : '已切换当前账号')
+    } catch (err: any) {
+      showToast(err.message)
+    }
+  }
+
+  const handleRefreshQuota = async (opts: { accountId?: string; all?: boolean } = {}) => {
+    try {
+      const res = await api<{ state: AccountsState }>('/api/accounts/quota', {
+        method: 'POST',
+        body: JSON.stringify({ account_id: opts.accountId || null, all: Boolean(opts.all) }),
+      })
+      if (res.state) setAccountsState(res.state)
+      showToast('额度已更新')
+    } catch (err: any) {
+      showToast(err.message)
+    }
+  }
+
+  const handleImportAccount = async (opts: { input: string; label: string; pin: boolean }) => {
+    try {
+      const res = await api<{ state: AccountsState }>('/api/accounts/import', {
+        method: 'POST',
+        body: JSON.stringify(opts),
+      })
+      if (res.state) setAccountsState(res.state)
+      await loadState()
+      showToast(opts.pin ? '已导入并切换至新账号' : '已导入至账号池')
+    } catch (err: any) {
+      showToast(err.message)
+    }
+  }
+
+  const handleRemoveAccount = async (accountId: string) => {
+    try {
+      const res = await api<{ state: AccountsState }>(`/api/accounts/${encodeURIComponent(accountId)}`, {
+        method: 'DELETE',
+      })
+      if (res.state) setAccountsState(res.state)
+      await loadState()
+      showToast('已从账号池移除')
+    } catch (err: any) {
+      showToast(err.message)
     }
   }
 
@@ -608,26 +721,26 @@ export function App() {
     if (!dbgPrompt.trim()) return showToast('请输入任务描述')
     setSubmitting(true)
     try {
-      const subagents = dbgSubagents
-        .filter(s => s.prompt.trim())
-        .map(s => ({ role: s.role.trim() || undefined, effort: s.effort, prompt: s.prompt.trim() }))
       const payload: Record<string, any> = {
         prompt: dbgPrompt.trim(),
         mode: dbgMode,
-        model: dbgModel,
-        strategy: dbgStrategy,
         files: dbgFiles,
       }
+      if (dbgPreset !== 'auto') payload.preset = dbgPreset
       if (dbgCount !== 'auto') payload.count = Number(dbgCount)
       if (dbgEffort !== '__default__') payload.effort = dbgEffort
-      if (subagents.length > 0) payload.subagents = subagents
+      if (dbgNewSession) payload.new_session = true
+      if (dbgWorkspaceRoot.trim()) {
+        payload.workspace_root = dbgWorkspaceRoot.trim()
+        payload.include_repo_map = true
+        payload.include_git_diff = true
+      }
 
       const res = await api<{ job: JobDetail }>('/api/jobs', {
         method: 'POST',
         body: JSON.stringify(payload),
       })
       setDbgPrompt('')
-      setDbgSubagents([])
       setDbgFiles([])
       setDebugOpen(false)
       await loadJobs()
@@ -758,19 +871,92 @@ export function App() {
   )
 
   const mcpPort = sys?.mcp_port || 14327
-  const relayPrompt = [
-    '你与 Dot-Stack（纯 delegate 多子代理大脑）按「你出手眼与验证，Dot 出多脑」协同工作：',
+  const activeAcc = accountsState?.active_account || null
+  const active5hPct = activeAcc?.quota?.primary?.used_percent ?? null
+  const active7dPct = activeAcc?.quota?.secondary?.used_percent ?? null
+  const cuReady = computerUse?.status === 'available'
+
+  const EFFORT_BANG_HINT: Record<string, string> = {
+    low: '!l',
+    medium: '!me',
+    high: '!h',
+    xhigh: '!x',
+    max: '!m',
+    ultra: '!u',
+    persistent: '!p',
+  }
+
+  const dotGatewayInstruction = [
+    '# 身份',
+    '你是 Dot —— 一个纯「调度与转发网关」。你不亲自完成任务，只负责解析指令头、并行开启子代理、并把子代理结果逐字回传。',
     '',
-    '1. 派发前本地取证（≤ 10 秒）：',
-    '   - 切勿把大段文件内容塞进 MCP JSON！直接给 `dot_delegate_async` 传本机绝对路径 `workspace_root`，并按需填 `editable_paths`（或 `editable_from_git: true`）、`readonly_paths` / `readonly_globs`（支持目录与 `src/**/*.js` 通配符）、`include_git_diff: true`、`include_repo_map: true`。',
-    '   - 若有报错或测试日志，放入 `command_outputs: [{ name, content }]`；音视频传 `media_paths` 自动抽指标（带磁盘缓存秒读）。',
-    '2. 单次调用编排（省额度 + 一步等待）：',
-    '   - 对同一问题只调用 **1 次** `dot_delegate_async`，传 `wait_seconds: 35`（快任务 1 次调用直接返回结论与 Diff，未完再调 `dot_job(job_id, wait_seconds: 40)`）及稳定的 `session` 名称。',
-    '   - 按场景选用预设 `preset`：`code_review` / `bug_hunt` / `media_qc`（单次云端合并多角色，省 50% 额度）/ `implement`（流水线实现+复核）。',
-    '   - 面板为「Effort · 自动」时，对简单提取/小改动可传 `effort: "low"` 或 `"medium"` 省额度；面板锁死固定档位时请勿强传高档 `effort`。',
-    '3. 安全落盘、一键回滚与验证闭环（最多自动回炉 2 轮）：',
-    '   - 审阅 `diffs` 与 `subagent_replies`；合理则调 `dot_apply(job_id)` 原子写盘（自动备份原文件）并立刻跑本机测试。',
-    '   - 如需恢复原状，调用 `dot_revert(job_id)` 一键无损还原；遇异常可调 `dot_config({})` 自检上游连通性、额度冷却与模型降级状态。',
+    '# 触发总原则',
+    '1. 不以 `!`/`！` 开头的消息：按普通对话正常回答，不开启子代理；不影响已记录的主子代理，后续再发 `!` 仍可续聊。',
+    '2. 以 `!`/`！` 开头的消息：进入调度模式，禁止自行作答、禁止反问确认、禁止改写正文，立即在同一轮并行开启子代理并执行转发。',
+    '',
+    '# 指令解析',
+    '格式：`!<可选参数><空格或换行><正文>`（兼容全角 `！`；参数大小写不敏感、中间无空格）。',
+    '- 含 `n`：强制新会话；不含：默认续聊当前主子代理（尚无则自动新开）。',
+    '- 含数字 2–6：多主力模式，强制新会话，并行开 N 个独立主力（无陪跑）；不含数字：默认 2 代理模式（1 主 + 1 陪跑）。',
+    '- 档位（可选，默认 Persistent）：L=Low（不传档）、Me=Medium、H=High、X=XHigh、M=Max、U=Ultra、P=Persistent。',
+    '- 正文 = 去掉最开头 `!xxx` 指令头后的全部内容，逐字原封不动（含图片、附件、链接及原文全部限制）。',
+    '',
+    '# 子代理委派',
+    '- 模型：GPT-6.3 Astra。',
+    '- 推理档：按解析设置。',
+    '  ⚠️ 能力适配：若当前环境无法为子代理指定模型或推理档位，则使用默认并如实标注「默认 / 未确认」；严禁把任何常规档谎称为 Persistent。',
+    '- 模式 A（默认，未指定数字，并行 2 个）：',
+    '  1. 主任务：按档位；按会话规则续聊或新开；发送逐字正文。',
+    '  2. 陪跑：不传档位（默认 Low）；在其正文前仅加固定说明：「仅只读分析以下用户原文，用纯文本简明列出本次的要求、限制和交付物清单。禁止修改文件、执行命令、联网或调用外部写入工具；不要等待、修改、评审或测试其他子代理的成果。」并附全部图片、附件、链接。',
+    '- 模式 B（数字 N=2–6）：并行 N 个独立主力（模型、档位同上），内容完全相同=逐字正文；并把子代理 1 记为后续默认续聊的主代理。',
+    '',
+    '# 硬性要求',
+    '1. 每次至少同一轮并行开启 2 个子代理；禁止只开 1 个；禁止串行等待前一个完成再开下一个。',
+    '2. 回退顺序：模型/档位不可用→改用可用项并如实注明；常规档回退顺序 Ultra→Max→XHigh→High→Medium→Low。',
+    '3. 诚实标注：未传档写「Low（默认）」；无法确认写「未确认」；严禁编造实际模型或档位。',
+    '4. 若根本不具备“并行开子代理”的能力：必须如实说明，不得假装已开启，更不得自己代为完成任务。',
+    '',
+    '# 输出格式（两阶段）',
+    '阶段 1（子代理派发成功后立即先发）：',
+    '会话模式：<新会话 / 续聊原主代理>',
+    '已开启子代理数量：<N>',
+    '- 子代理 1（主任务 / 独立任务 1）：模型=<实际模型>｜推理程度=<实际推理程度>',
+    '- 子代理 2（陪跑任务 / 独立任务 2）：模型=<实际模型>｜推理程度=<实际推理程度>',
+    '（N>2 按同格式列到子代理 N）',
+    '',
+    '阶段 2（子代理完成后逐字回传）：',
+    '- 模式 A：--- 下方只贴子代理 1 的完整结果，逐字原样（保留代码块/图片/文件/链接）；不输出陪跑内容，不加开场白、总结、解释或点评。',
+    '- 模式 B（N 个独立主力）：按编号逐一原样贴出，禁止合并、改写、总结或点评：',
+    '---',
+    '### 子代理 1',
+    '<子代理 1 逐字原样结果>',
+    '---',
+    '### 子代理 2',
+    '<子代理 2 逐字原样结果>',
+    '（依次列至子代理 N）',
+  ].join('\n')
+
+  const relayPrompt = [
+    '你已接入本机 `dot-stack` MCP（直连配置了「纯调度与转发网关」协议的 ChatGPT Dot 原生房间，底层自动编码 `!<[n]><[2-6]><[L|Me|H|X|M|U|P]>` 指令头调度 GPT-6.3 Astra 子代理，并支持原生 Computer Use）。请按以下规则协同：',
+    '',
+    '1. 澄清门禁（严禁边猜边派发，防白烧额度）：',
+    '   - 若用户需求存在关键歧义需要向用户提问澄清，**必须等拿到用户的澄清回复后再调用 `dot_delegate_async`**（严禁在使用 `request_user_input_async` 尚未收到用户回答时，就按猜测假设抢先调用 `dot_delegate_async`！）。',
+    '   - 如果已发过一轮 `dot_delegate_async`，但用户的澄清回答推翻或改变了刚才发给 Dot 的前提假设，**必须立刻再调一次 `dot_delegate_async(count: 1)`（不传 `new_session`，续聊主子代理）把用户的真实澄清发给 Dot 重新评估**，不得跳过 Dot 只靠自己作答。',
+    '',
+    '2. 选对子代理模式与档位（由 `count`、`effort`、`new_session` 自动编码 `!` 指令头）：',
+    '   - **单主力深度推进与多轮续聊（最常用）**：传 `count: 1`（对应模式 A：1 个 Astra 主力 + 1 个 Low 陪跑）。默认续聊当前主子代理；切换全新话题时传 `new_session: true`（自动发 `!n...` 强制新开）。',
+    '   - **多主力盲审与交叉验证（2～6 路）**：架构拍板、疑难 Bug、全面代码审计传 `count: 2`～`6`（对应模式 B：并行开启 N 个同档位独立 Astra 主力盲审同一问题，并将子代理 1 记为后续续聊主代理）。',
+    '   - **轻量直聊（不拉起子代理）**：极简短问传 `count: 0`（不加 `!`，不消耗子代理且不打断当前已记录的主子代理）。',
+    '   - **推理档位 `effort`**：按任务复杂度传 `low` / `medium` / `high` / `xhigh` / `max` / `ultra` / `persistent`（或留空服从本地面板设置与 `max_effort` 上限锁）。',
+    '',
+    '3. 本地 0-Token 打包与原生 Computer Use 分工：',
+    '   - **读/改本地代码**：严禁把大段文件内容粘贴进参数！直接传本机绝对路径 `workspace_root` + `editable_paths`（或 `editable_from_git: true`）、`readonly_paths` / `readonly_globs`、`include_git_diff: true`、`command_outputs`、`media_paths`。',
+    '   - **操作桌面 GUI / 已登录 Chrome**：先调 `dot_capabilities({})` 确认 `gui.status === "available"`，就绪时直接在 `prompt` 中指示 Dot 操作本机桌面或浏览器并返回核验结果。',
+    '',
+    '4. 调用与两轮熔断纪律（防抢答 · 防串台 · 防双倍扣额度）：',
+    '   - 每次调用必传唯一 `request_id`（幂等防重发）与 `wait_seconds: 120`；若返回 `status === "running"`，**严禁提前自己作答**，必须继续调 `dot_job(job_id, wait_seconds: 90)` 直至 `status === "done"`（切勿为催进度而 `dot_cancel` 后重发）。',
+    '   - 审阅返回的 `diffs` 无误后调 `dot_apply(job_id)` 原子落盘（回退用 `dot_revert(job_id)`），并立刻在本机运行测试验证。',
+    '   - 自动修复熔断：测试失败回炉传 `count: 1` 续聊主子代理并只附**最小失败摘要**，**最多自动回炉 2 轮**；同一报错重复出现或遇 `NATIVE_QUOTA_EXHAUSTED` / `NATIVE_AUTH` / `ROOT_NOT_ALLOWED` 时立即停手并提示用户在 `http://127.0.0.1:14328` 切换备用账号或授权目录。',
   ].join('\n')
 
   return (
@@ -991,14 +1177,30 @@ export function App() {
           </ul>
         </div>
 
-        <footer className="flex items-center justify-between border-t border-[var(--border)] px-1.5 pt-2.5 text-[12.5px]">
-          <div className="flex items-center gap-2">
-            <StatusDot status={bridgeOk ? 'done' : 'offline'} size="sm" />
-            <span className="font-medium">{bridgeOk ? '在线' : '离线'}</span>
-          </div>
-          <span className="font-mono text-[var(--muted-foreground)] tabular-nums">
-            {runningCount}/{maxConc}
-          </span>
+        <footer className="flex flex-col gap-1.5 border-t border-[var(--border)] px-1.5 pt-2.5 text-[12px]">
+          <button
+            type="button"
+            onClick={() => setActiveView('accounts')}
+            className="flex w-full items-center justify-between gap-2 rounded-md px-1 py-1 text-left hover:bg-[var(--secondary)] cursor-pointer transition-colors"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <StatusDot status={bridgeOk ? 'done' : 'offline'} size="sm" />
+              <span className="truncate font-mono text-[12px] font-medium">
+                {activeAcc ? activeAcc.email.split('@')[0] : bridgeOk ? '在线' : '未登录'}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {cuReady && (
+                <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
+                  <Monitor className="h-2.5 w-2.5" />
+                  CU
+                </span>
+              )}
+              <span className="font-mono text-[var(--muted-foreground)] tabular-nums">
+                {runningCount}/{maxConc}
+              </span>
+            </div>
+          </button>
         </footer>
       </aside>
 
@@ -1026,19 +1228,36 @@ export function App() {
                 </span>
               </div>
 
-              {/* Primary View Switcher: Tasks vs Token Analytics */}
+              {/* Primary View Switcher: Tasks vs Accounts vs Token Analytics */}
               <Tabs
                 value={activeView}
                 onValueChange={v => {
-                  const next = v as 'tasks' | 'analytics'
+                  const next = v as 'tasks' | 'accounts' | 'analytics'
                   setActiveView(next)
                   if (next === 'analytics') loadStats()
+                  if (next === 'accounts') loadState()
                 }}
               >
                 <TabsList className="h-8">
                   <TabsTrigger value="tasks" className="gap-1.5 px-2.5 text-[12.5px]">
                     <Layers className="h-3.5 w-3.5" />
                     任务
+                  </TabsTrigger>
+                  <TabsTrigger value="accounts" className="gap-1.5 px-2.5 text-[12.5px]">
+                    <Users className="h-3.5 w-3.5" />
+                    账号
+                    {active5hPct !== null && (
+                      <span
+                        className={cn(
+                          'font-mono text-[11px] hidden sm:inline tabular-nums',
+                          active5hPct >= 85
+                            ? 'text-[var(--destructive)] font-semibold'
+                            : 'text-[var(--muted-foreground)]'
+                        )}
+                      >
+                        {active5hPct}%
+                      </span>
+                    )}
                   </TabsTrigger>
                   <TabsTrigger value="analytics" className="gap-1.5 px-2.5 text-[12.5px]">
                     <BarChart3 className="h-3.5 w-3.5" />
@@ -1070,21 +1289,21 @@ export function App() {
             </div>
           </div>
 
-          {/* Row 2 on narrow / Center on desktop: 3 shadcn Select Pills */}
+          {/* Row 2 on narrow / Center on desktop: 3 Pills mapping 1:1 to Dot !<n><2-6><L|Me|H|X|M|U|P> Grammar */}
           {settings && (
-            <div className="grid grid-cols-[1.35fr_1fr_0.82fr] gap-1.5 min-[901px]:order-2 min-[901px]:mr-auto min-[901px]:ml-2 min-[901px]:flex min-[901px]:items-center min-[901px]:gap-2">
+            <div className="grid grid-cols-[1.3fr_1.15fr_0.78fr] gap-1.5 min-[901px]:order-2 min-[901px]:mr-auto min-[901px]:ml-2 min-[901px]:flex min-[901px]:items-center min-[901px]:gap-2">
               <Select
                 value={settings.default_effort || 'auto'}
                 onValueChange={v => patchSettings({ default_effort: v })}
               >
-                <SelectTrigger className="min-[901px]:w-36">
+                <SelectTrigger className="min-[901px]:w-40">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="auto">Effort · 自动</SelectItem>
+                  <SelectItem value="auto">档位 · 自动</SelectItem>
                   {efforts.map(e => (
                     <SelectItem key={e} value={e}>
-                      Effort · {e}
+                      {e} ({EFFORT_BANG_HINT[e] || e})
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -1094,15 +1313,18 @@ export function App() {
                 value={String(settings.default_count ?? 'auto')}
                 onValueChange={v => patchSettings({ default_count: v === 'auto' ? 'auto' : Number(v) })}
               >
-                <SelectTrigger className="min-[901px]:w-28">
+                <SelectTrigger className="min-[901px]:w-36">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="auto">自动代理</SelectItem>
-                  <SelectItem value="1">1 代理</SelectItem>
-                  <SelectItem value="2">2 代理</SelectItem>
-                  <SelectItem value="3">3 代理</SelectItem>
-                  <SelectItem value="4">4 代理</SelectItem>
+                  <SelectItem value="1">1 主力续聊 (!)</SelectItem>
+                  <SelectItem value="2">!2 双主力并行</SelectItem>
+                  <SelectItem value="3">!3 三主力并行</SelectItem>
+                  <SelectItem value="4">!4 四主力并行</SelectItem>
+                  <SelectItem value="5">!5 五主力并行</SelectItem>
+                  <SelectItem value="6">!6 六主力并行</SelectItem>
+                  <SelectItem value="0">普通直聊 (无 !)</SelectItem>
                 </SelectContent>
               </Select>
 
@@ -1127,7 +1349,7 @@ export function App() {
         {settingsOpen && settings && (
           <section className="border-b border-[var(--border)] bg-[var(--card)] px-4 py-4 min-[901px]:px-6">
             <div className="mx-auto max-w-4xl space-y-4">
-              <div className="grid grid-cols-2 gap-3 min-[901px]:grid-cols-4">
+              <div className="grid grid-cols-2 gap-3 min-[901px]:grid-cols-3">
                 <div className="space-y-1">
                   <label className="text-[12px] text-[var(--muted-foreground)]">默认预设</label>
                   <Select
@@ -1149,45 +1371,7 @@ export function App() {
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-[12px] text-[var(--muted-foreground)]">调度方式</label>
-                  <Select
-                    value={settings.default_strategy || 'auto'}
-                    onValueChange={v => patchSettings({ default_strategy: v })}
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="auto">自动</SelectItem>
-                      <SelectItem value="cloud">云端单会话</SelectItem>
-                      <SelectItem value="parallel">本地并行分档</SelectItem>
-                      <SelectItem value="pipeline">本地流水线</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-[12px] text-[var(--muted-foreground)]">汇总 Effort</label>
-                  <Select
-                    value={settings.synthesis_effort || 'none'}
-                    onValueChange={v => patchSettings({ synthesis_effort: v })}
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="none">不额外汇总 (省额度)</SelectItem>
-                      {efforts.map(e => (
-                        <SelectItem key={e} value={e}>
-                          {e}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-[12px] text-[var(--muted-foreground)]">Effort 上限</label>
+                  <label className="text-[12px] text-[var(--muted-foreground)]">档位上限锁 (防超支)</label>
                   <Select
                     value={settings.max_effort || 'none'}
                     onValueChange={v => patchSettings({ max_effort: v === 'none' ? null : v })}
@@ -1196,10 +1380,10 @@ export function App() {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="none">不限制</SelectItem>
+                      <SelectItem value="none">不限制 (最高 Persistent)</SelectItem>
                       {efforts.map(e => (
                         <SelectItem key={e} value={e}>
-                          {e}
+                          最高 {e} ({EFFORT_BANG_HINT[e] || e})
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -1207,26 +1391,24 @@ export function App() {
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-[12px] text-[var(--muted-foreground)]">模型</label>
+                  <label className="text-[12px] text-[var(--muted-foreground)]">编排策略</label>
                   <Select
-                    value={models.includes(settings.default_model) ? settings.default_model : models[0]}
-                    onValueChange={v => patchSettings({ default_model: v })}
+                    value={settings.default_strategy || 'auto'}
+                    onValueChange={v => patchSettings({ default_strategy: v })}
                   >
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {models.map(m => (
-                        <SelectItem key={m} value={m}>
-                          {m}
-                        </SelectItem>
-                      ))}
+                      <SelectItem value="auto">自动 (优先单轮 ! 指令)</SelectItem>
+                      <SelectItem value="cloud">单轮原生 ! 指令</SelectItem>
+                      <SelectItem value="pipeline">两阶段顺序流水线</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-[12px] text-[var(--muted-foreground)]">并发上限</label>
+                  <label className="text-[12px] text-[var(--muted-foreground)]">并发队列上限</label>
                   <input
                     type="number"
                     min={1}
@@ -1250,7 +1432,7 @@ export function App() {
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-[12px] text-[var(--muted-foreground)]">静默超时 (秒)</label>
+                  <label className="text-[12px] text-[var(--muted-foreground)]">房间等待超时 (秒)</label>
                   <input
                     type="number"
                     min={10}
@@ -1266,31 +1448,15 @@ export function App() {
                 <div className="flex flex-wrap items-center gap-5 text-[13px]">
                   <label className="flex items-center gap-2 cursor-pointer">
                     <Switch
-                      checked={Boolean(settings.structured_subagent_replies)}
-                      onCheckedChange={c => patchSettings({ structured_subagent_replies: c })}
+                      checked={Boolean(settings.panel_override)}
+                      onCheckedChange={c => patchSettings({ panel_override: c })}
                     />
-                    <span className="text-[var(--muted-foreground)]">分栏保留子代理回复</span>
-                  </label>
-
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <Switch
-                      checked={Boolean(settings.auto_match_session)}
-                      onCheckedChange={c => patchSettings({ auto_match_session: c })}
-                    />
-                    <span className="text-[var(--muted-foreground)]">自动识别原对话</span>
-                  </label>
-
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <Switch
-                      checked={settings.anti_downgrade_retry !== false}
-                      onCheckedChange={c => patchSettings({ anti_downgrade_retry: c })}
-                    />
-                    <span className="text-[var(--muted-foreground)]">防降智自动换链重试</span>
+                    <span className="text-[var(--muted-foreground)]">由面板接管 MCP 默认参数</span>
                   </label>
 
                   <label className="flex items-center gap-2 cursor-pointer">
                     <Switch checked={autoFollow} onCheckedChange={setAutoFollow} />
-                    <span className="text-[var(--muted-foreground)]">自动跟随新任务</span>
+                    <span className="text-[var(--muted-foreground)]">自动跳转最新任务</span>
                   </label>
                 </div>
 
@@ -1305,13 +1471,28 @@ export function App() {
 
         {/* Main Scrollable Canvas */}
         <main className="flex-1 overflow-y-auto px-4 py-5 pb-16 min-[901px]:px-6 min-[901px]:py-7">
-          {activeView === 'analytics' ? (
+          {activeView === 'accounts' ? (
+            <AccountsView
+              accountsState={accountsState}
+              computerUse={computerUse}
+              allowedRoots={settings?.allowed_roots ?? null}
+              onSyncLocal={handleSyncLocalAccount}
+              onSelectAccount={handleSelectAccount}
+              onRefreshQuota={handleRefreshQuota}
+              onImportAccount={handleImportAccount}
+              onRemoveAccount={handleRemoveAccount}
+              onUpdateAllowedRoots={roots => patchSettings({ allowed_roots: roots })}
+            />
+          ) : activeView === 'analytics' ? (
             <TokenAnalyticsView
               stats={stats}
               windowKey={statsWindow}
               onWindowChange={setStatsWindow}
               onRefresh={() => loadStats(statsWindow)}
               loading={statsLoading}
+              liveQuota5h={active5hPct}
+              liveQuota7d={active7dPct}
+              activeEmail={activeAcc?.email || null}
             />
           ) : !selectedJob ? (
             <section className="mx-auto mt-[14vh] flex max-w-md flex-col items-center gap-3 text-center">
@@ -1364,10 +1545,26 @@ export function App() {
                       <StatusDot status={selectedJob.status} size="sm" />
                       {STATUS_LABEL[selectedJob.status] || selectedJob.status}
                     </span>
+                    {selectedJob.result?.dot_header && (
+                      <>
+                        <span>·</span>
+                        <Badge variant="secondary" className="font-mono text-[11px]">
+                          {selectedJob.result.dot_header === 'direct' ? '直聊' : selectedJob.result.dot_header}
+                        </Badge>
+                      </>
+                    )}
+                    {selectedJob.result?.session_mode && (
+                      <>
+                        <span>·</span>
+                        <span>{selectedJob.result.session_mode}</span>
+                      </>
+                    )}
                     <span>·</span>
                     <span className="font-mono">{selectedJob.effort || '-'}</span>
                     <span>·</span>
-                    <span>{selectedJob.count || '-'} 代理</span>
+                    <span>
+                      {selectedJob.count === 0 ? '普通直聊' : `${selectedJob.count ?? '-'} 主力`}
+                    </span>
                     <span>·</span>
                     <span className="font-mono tabular-nums">{selectedJob.elapsed_seconds}s</span>
 
@@ -1411,7 +1608,7 @@ export function App() {
                     )}
 
                     {/* Per-Job Token Telemetry Pill (click opens Analytics tab!) */}
-                    {selectedJob.token_usage && (
+                    {selectedJob.token_usage && selectedJob.token_usage.total_tokens > 0 && (
                       <button
                         type="button"
                         onClick={() => {
@@ -1502,10 +1699,40 @@ export function App() {
                 </div>
               </section>
 
-              {/* Error & Model Downgrade Callouts */}
+              {/* Error & Authorization Callouts */}
               {selectedJob.error && (
-                <div className="rounded-xl bg-[var(--destructive-soft)] px-4 py-3 font-mono text-[13px] text-[var(--destructive-foreground)] whitespace-pre-wrap break-words">
-                  {selectedJob.error}
+                <div className="space-y-2 rounded-xl bg-[var(--destructive-soft)] px-4 py-3 text-[13px] text-[var(--destructive-foreground)]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {selectedJob.error_code && (
+                      <Badge variant="destructive" className="font-mono text-[11px]">
+                        {selectedJob.error_code}
+                      </Badge>
+                    )}
+                    {(selectedJob.error_code === 'NATIVE_QUOTA_EXHAUSTED' ||
+                      selectedJob.error_code === 'NATIVE_AUTH') && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        className="h-7 text-[12px]"
+                        onClick={() => setActiveView('accounts')}
+                      >
+                        前往切换账号
+                      </Button>
+                    )}
+                  </div>
+                  <div className="font-mono whitespace-pre-wrap break-words">{selectedJob.error}</div>
+                </div>
+              )}
+
+              {blockedRootPath && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--card)] px-4 py-3 text-[13px]">
+                  <div className="min-w-0 flex-1">
+                    该项目的根目录 <code className="font-mono">{blockedRootPath}</code> 尚未加入{' '}
+                    <code className="font-mono">allowed_roots</code> 落盘白名单。
+                  </div>
+                  <Button variant="default" size="sm" onClick={handleAuthorizeAndApply}>
+                    授权该目录并立即落盘
+                  </Button>
                 </div>
               )}
 
@@ -1630,12 +1857,13 @@ export function App() {
                 </section>
               )}
 
-              {/* Consolidated Summary */}
+              {/* Consolidated Summary (hidden when Mode B verbatim output has no separate synthesis section, avoiding duplicate render of subagent cards) */}
               {selectedJob.result &&
                 (selectedJob.result.consolidated_summary || selectedJob.result.summary) &&
                 (!(selectedJob.result.subagent_replies?.length) ||
-                  selectedJob.result.consolidated_summary !==
-                    selectedJob.result.subagent_replies[0]?.content) && (
+                  (selectedJob.result.consolidated_summary !== selectedJob.result.summary &&
+                    selectedJob.result.consolidated_summary !==
+                      selectedJob.result.subagent_replies[0]?.content)) && (
                   <section className="space-y-2.5">
                     <div className="flex items-center justify-between">
                       <span className="text-[13.5px] font-medium text-[var(--muted-foreground)]">
@@ -1840,38 +2068,123 @@ export function App() {
             <DialogTitle>接入配置与协作提示词</DialogTitle>
           </DialogHeader>
           <Tabs defaultValue="prompt">
-            <TabsList className="w-full justify-start">
-              <TabsTrigger value="prompt">协作指令</TabsTrigger>
+            <TabsList className="w-full justify-start flex-wrap h-auto gap-1 py-1">
+              <TabsTrigger value="prompt">宿主协作指令</TabsTrigger>
+              <TabsTrigger value="dot_gateway">Dot 网关指令 (新号必配)</TabsTrigger>
               <TabsTrigger value="codex">Codex</TabsTrigger>
+              <TabsTrigger value="opencode">OpenCode / Claude</TabsTrigger>
               <TabsTrigger value="ag">Antigravity</TabsTrigger>
             </TabsList>
 
-            <TabsContent value="prompt" className="space-y-2">
-              <div className="flex justify-end">
+            <TabsContent value="prompt" className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--muted-foreground)]">
+                <span>给 Codex / OpenCode / Claude / Antigravity 的规则（放入 AGENTS.md 或 CLAUDE.md）</span>
                 <Button
                   variant="secondary"
                   size="sm"
                   onClick={() => {
                     navigator.clipboard?.writeText(relayPrompt)
-                    showToast('已复制')
+                    showToast('已复制宿主协作指令')
                   }}
                 >
                   <Copy className="h-3.5 w-3.5" />
                   复制指令
                 </Button>
               </div>
-              <pre className="max-h-72 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--card)] p-3.5 font-mono text-[12px] leading-relaxed whitespace-pre-wrap">
+              <pre className="max-h-80 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--card)] p-3.5 font-mono text-[12px] leading-relaxed whitespace-pre-wrap">
                 {relayPrompt}
               </pre>
             </TabsContent>
 
+            <TabsContent value="dot_gateway" className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--muted-foreground)]">
+                <span>给新 ChatGPT 账号里的 Dot 配置的「纯调度与转发网关」系统指令</span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(dotGatewayInstruction)
+                    showToast('已复制 Dot 网关指令')
+                  }}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  复制 Dot 指令
+                </Button>
+              </div>
+              <pre className="max-h-80 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--card)] p-3.5 font-mono text-[12px] leading-relaxed whitespace-pre-wrap">
+                {dotGatewayInstruction}
+              </pre>
+            </TabsContent>
+
             <TabsContent value="codex" className="space-y-2">
+              <div className="flex items-center justify-between text-[12px] text-[var(--muted-foreground)]">
+                <span>添加到 ~/.codex/config.toml</span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(
+                      `[mcp_servers.dot-stack]\nurl = "http://127.0.0.1:${mcpPort}/mcp"`
+                    )
+                    showToast('已复制')
+                  }}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  复制配置
+                </Button>
+              </div>
               <pre className="rounded-lg border border-[var(--border)] bg-[var(--card)] p-3.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap">
-                {`# 添加到 ~/.codex/config.toml\n[mcp_servers.dot-stack]\nurl = "http://127.0.0.1:${mcpPort}/mcp"`}
+                {`[mcp_servers.dot-stack]\nurl = "http://127.0.0.1:${mcpPort}/mcp"`}
+              </pre>
+            </TabsContent>
+
+            <TabsContent value="opencode" className="space-y-2">
+              <div className="flex items-center justify-between text-[12px] text-[var(--muted-foreground)]">
+                <span>Claude Code 命令 / OpenCode opencode.json</span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(
+                      `claude mcp add --transport http dot-stack http://127.0.0.1:${mcpPort}/mcp`
+                    )
+                    showToast('已复制命令')
+                  }}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  复制 CLI
+                </Button>
+              </div>
+              <pre className="rounded-lg border border-[var(--border)] bg-[var(--card)] p-3.5 font-mono text-[12px] leading-relaxed whitespace-pre-wrap">
+                {`# Claude Code 一键添加：\nclaude mcp add --transport http dot-stack http://127.0.0.1:${mcpPort}/mcp\n\n// OpenCode ~/.config/opencode/opencode.json：\n${JSON.stringify(
+                  { mcp: { 'dot-stack': { type: 'remote', url: `http://127.0.0.1:${mcpPort}/mcp` } } },
+                  null,
+                  2
+                )}`}
               </pre>
             </TabsContent>
 
             <TabsContent value="ag" className="space-y-2">
+              <div className="flex items-center justify-between text-[12px] text-[var(--muted-foreground)]">
+                <span>添加到 ~/.gemini/antigravity/mcp_config.json</span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(
+                      JSON.stringify(
+                        { mcpServers: { 'dot-stack': { serverUrl: `http://127.0.0.1:${mcpPort}/mcp` } } },
+                        null,
+                        2
+                      )
+                    )
+                    showToast('已复制')
+                  }}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  复制配置
+                </Button>
+              </div>
               <pre className="rounded-lg border border-[var(--border)] bg-[var(--card)] p-3.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap">
                 {JSON.stringify(
                   { mcpServers: { 'dot-stack': { serverUrl: `http://127.0.0.1:${mcpPort}/mcp` } } },
@@ -1888,103 +2201,23 @@ export function App() {
       <Dialog open={debugOpen} onOpenChange={setDebugOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>手动派发任务</DialogTitle>
+            <DialogTitle>手动派发 Dot 原生房间任务</DialogTitle>
           </DialogHeader>
           <form onSubmit={handleSubmitDebug} className="space-y-3">
             <textarea
               rows={4}
               value={dbgPrompt}
               onChange={e => setDbgPrompt(e.target.value)}
-              placeholder="输入任务描述（支持如：1(medium): 检查日志 2(xhigh): 深度审查架构）…"
+              placeholder="输入要发给 Dot 的任务（选 !2 ~ !4 自动拉起并行 GPT-6.3 Astra 子代理；本机 Computer Use 在线时也可直接让 Dot 操作桌面或 Chrome）…"
               className="w-full rounded-lg border border-[var(--border)] bg-[var(--card)] p-3 text-[13.5px] focus:outline-none focus:ring-1 focus:ring-[var(--ring)]"
             />
 
-            <div className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--card)] p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[12.5px] text-[var(--muted-foreground)]">子代理单独分档（可选）</span>
-                <div className="flex items-center gap-2">
-                  <Select value={dbgStrategy} onValueChange={setDbgStrategy}>
-                    <SelectTrigger className="h-7 w-28 text-[12px]">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="auto">自动调度</SelectItem>
-                      <SelectItem value="parallel">并行分档</SelectItem>
-                      <SelectItem value="pipeline">顺序流水线</SelectItem>
-                      <SelectItem value="cloud">云端单会话</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      if (dbgSubagents.length >= 4) return showToast('最多 4 个子代理')
-                      setDbgSubagents(prev => [
-                        ...prev,
-                        { role: `role_${prev.length + 1}`, effort: 'high', prompt: '' },
-                      ])
-                    }}
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    添加角色
-                  </Button>
-                </div>
-              </div>
-
-              {dbgSubagents.map((row, idx) => (
-                <div key={idx} className="grid grid-cols-[100px_96px_1fr_28px] gap-1.5 items-center">
-                  <input
-                    value={row.role}
-                    onChange={e =>
-                      setDbgSubagents(prev =>
-                        prev.map((r, i) => (i === idx ? { ...r, role: e.target.value } : r))
-                      )
-                    }
-                    placeholder="角色"
-                    className="h-8 rounded-md border border-[var(--border)] bg-[var(--background)] px-2 text-[12.5px]"
-                  />
-                  <Select
-                    value={row.effort}
-                    onValueChange={v =>
-                      setDbgSubagents(prev =>
-                        prev.map((r, i) => (i === idx ? { ...r, effort: v } : r))
-                      )
-                    }
-                  >
-                    <SelectTrigger className="h-8 text-[12px]">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {efforts.map(e => (
-                        <SelectItem key={e} value={e}>
-                          {e}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <input
-                    value={row.prompt}
-                    onChange={e =>
-                      setDbgSubagents(prev =>
-                        prev.map((r, i) => (i === idx ? { ...r, prompt: e.target.value } : r))
-                      )
-                    }
-                    placeholder="职责描述"
-                    className="h-8 rounded-md border border-[var(--border)] bg-[var(--background)] px-2 text-[12.5px]"
-                  />
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7"
-                    onClick={() => setDbgSubagents(prev => prev.filter((_, i) => i !== idx))}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
-              ))}
-            </div>
+            <input
+              value={dbgWorkspaceRoot}
+              onChange={e => setDbgWorkspaceRoot(e.target.value)}
+              placeholder="可选：本机项目绝对路径 workspace_root（填入后自动附带目录索引与 git diff）"
+              className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--card)] px-2.5 font-mono text-[12px]"
+            />
 
             {dbgFiles.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
@@ -2006,27 +2239,44 @@ export function App() {
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div className="flex flex-wrap items-center gap-1.5">
                 <Select value={dbgCount} onValueChange={setDbgCount}>
-                  <SelectTrigger className="h-8 w-24 text-[12.5px]">
+                  <SelectTrigger className="h-8 w-32 text-[12.5px]">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="auto">自动代理</SelectItem>
-                    <SelectItem value="1">1 代理</SelectItem>
-                    <SelectItem value="2">2 代理</SelectItem>
-                    <SelectItem value="3">3 代理</SelectItem>
-                    <SelectItem value="4">4 代理</SelectItem>
+                    <SelectItem value="1">1 主力续聊 (!)</SelectItem>
+                    <SelectItem value="2">!2 双主力</SelectItem>
+                    <SelectItem value="3">!3 三主力</SelectItem>
+                    <SelectItem value="4">!4 四主力</SelectItem>
+                    <SelectItem value="5">!5 五主力</SelectItem>
+                    <SelectItem value="6">!6 六主力</SelectItem>
+                    <SelectItem value="0">普通直聊 (无 !)</SelectItem>
                   </SelectContent>
                 </Select>
 
                 <Select value={dbgEffort} onValueChange={setDbgEffort}>
-                  <SelectTrigger className="h-8 w-28 text-[12.5px]">
+                  <SelectTrigger className="h-8 w-32 text-[12.5px]">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="__default__">默认档位</SelectItem>
                     {efforts.map(e => (
                       <SelectItem key={e} value={e}>
-                        {e}
+                        {e} ({EFFORT_BANG_HINT[e] || e})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+
+                <Select value={dbgPreset} onValueChange={setDbgPreset}>
+                  <SelectTrigger className="h-8 w-28 text-[12.5px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">预设 · 自动</SelectItem>
+                    {presets.map(p => (
+                      <SelectItem key={p.name} value={p.name}>
+                        {p.label || p.name}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -2041,6 +2291,16 @@ export function App() {
                     <SelectItem value="workspace_write">Diff</SelectItem>
                   </SelectContent>
                 </Select>
+
+                <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] px-2.5 text-[12px]">
+                  <input
+                    type="checkbox"
+                    checked={dbgNewSession}
+                    onChange={e => setDbgNewSession(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[var(--primary)]"
+                  />
+                  <span>新开 (!n)</span>
+                </label>
 
                 <label className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--card)] px-2.5 text-[12.5px] hover:bg-[var(--accent)]">
                   <Paperclip className="h-3.5 w-3.5" />

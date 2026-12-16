@@ -146,7 +146,11 @@ export function parseSubagentReplies(
         end = summaryMatch.index ?? 0
       }
       const role = m[1].trim()
-      const content = text.slice(start, end).trim()
+      const content = text
+        .slice(start, end)
+        .replace(/(?:^|\r?\n)(?:---[ \t]*\r?\n)?#{2,4}[ \t]*(?:子代理|Subagent|Agent)[ \t]*\d+[^\r\n]*\s*$/gi, '')
+        .replace(/(?:^|\r?\n)---[ \t]*\s*$/g, '')
+        .trim()
       sections.push(toReply(role, content, matchAgentMeta(role, i, agents, used)))
     }
 
@@ -161,7 +165,7 @@ export function parseSubagentReplies(
   }
 
   // 2) Natural Chinese/English headings
-  const headingRe = /^#{2,4}\s*(?:子代理|Subagent|Agent)\s*\d*\s*[（(:：-]?\s*([^\n）)]+)[）)]?\s*$/gim
+  const headingRe = /^#{2,4}[ \t]*(?:子代理|Subagent|Agent)[ \t]*(\d*)[ \t]*(?:[（(:：|-][ \t]*([^\r\n）)]+)[）)]?)?[ \t]*$/gim
   const headingMatches = [...text.matchAll(headingRe)]
   if (headingMatches.length > 0) {
     const endSummaryRe = /^#{2,4}\s*(?:综合汇总|汇总|总结|结论|Summary|Synthesis|Conclusion)\b[^\n]*$/gim
@@ -176,9 +180,13 @@ export function parseSubagentReplies(
       if (endMatch && (endMatch.index ?? 0) > start && (endMatch.index ?? 0) < end) {
         end = endMatch.index ?? 0
       }
-      const role = m[1].trim()
-      const content = text.slice(start, end).trim()
-      sections.push(toReply(role, content, matchAgentMeta(role, i, agents, used)))
+      const num = (m[1] || '').trim()
+      const explicitRole = (m[2] || '').trim()
+      const meta = matchAgentMeta(explicitRole || num, i, agents, used)
+      const fallbackMetaRole = meta?.path ? String(meta.path).replace(/^\/root\//, '') : ''
+      const role = explicitRole || fallbackMetaRole || (num ? `子代理 ${num}` : `Subagent ${i + 1}`)
+      const content = text.slice(start, end).replace(/(?:^|\r?\n)---[ \t]*\s*$/g, '').trim()
+      sections.push(toReply(role, content, meta))
     }
     const consolidated = endMatch ? text.slice((endMatch.index ?? 0) + endMatch[0].length).trim() : ''
     return {

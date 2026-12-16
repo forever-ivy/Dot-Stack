@@ -54,8 +54,8 @@ function sanitizeRoleSlug(role, fallbackIndex) {
 
 function normalizeSubagents(rawSubagents, { defaultEffort, maxEffort, defaultModel, defaultMode, hasFiles }) {
   if (!Array.isArray(rawSubagents) || rawSubagents.length === 0) return null
-  if (rawSubagents.length > 4) {
-    throw new Error('subagents cannot exceed 4 items')
+  if (rawSubagents.length > 6) {
+    throw new Error('subagents cannot exceed 6 items')
   }
   return rawSubagents.map((item, idx) => {
     if (!item || typeof item !== 'object') {
@@ -111,16 +111,21 @@ function shouldUseLocalOrchestrator({ strategy, subagents, defaultStrategy, hasP
   return { useLocal: false, mode: 'cloud' }
 }
 
-function buildCloudRolePackPrompt(overallPrompt, subagents = []) {
+function buildCloudRolePackPrompt(overallPrompt, subagents = [], { verbatimGateway = false } = {}) {
   if (!Array.isArray(subagents) || subagents.length === 0) return overallPrompt
   const roleLines = subagents.map((s, idx) => {
     const cleanInst = String(s.prompt || '').split('\n\nUser Task:\n')[0].trim()
-    return `${idx + 1}. Role "${s.role}": ${cleanInst}`
+    return verbatimGateway
+      ? `${idx + 1}. [${s.role}] ${cleanInst}`
+      : `${idx + 1}. Role "${s.role}": ${cleanInst}`
   })
+  const heading = verbatimGateway
+    ? '[Required Inspection & Verification Dimensions]'
+    : `[Subagent Role Assignments — Spawn ${subagents.length} parallel subagents matching these exact roles]`
   return [
     overallPrompt,
     '',
-    `[Subagent Role Assignments — Spawn ${subagents.length} parallel subagents matching these exact roles]`,
+    heading,
     ...roleLines,
   ].join('\n').slice(0, 32000)
 }
@@ -165,6 +170,9 @@ async function runSingleSubagent({
     effort: spec.effort,
     mode: spec.mode,
     files,
+    ...(Array.isArray(spec.editableSlotNames) && spec.editableSlotNames.length > 0
+      ? { editableNames: spec.editableSlotNames }
+      : {}),
   }
   if (followup) payload.followup = followup
 
@@ -426,7 +434,7 @@ async function executeLocalOrchestration({
       try {
         out = await runSingleSubagent({
           bridgeClient,
-          spec,
+          spec: { ...spec, editableSlotNames },
           fullPrompt: stagePrompt,
           fallbackCleanPrompt: cleanStagePrompt,
           files: useStageDelta ? deltaBase.files : currentFiles,
@@ -496,7 +504,7 @@ async function executeLocalOrchestration({
 
       return runSingleSubagent({
         bridgeClient,
-        spec,
+        spec: { ...spec, editableSlotNames },
         fullPrompt: prompt,
         fallbackCleanPrompt: cleanPrompt,
         files: useBranchDelta ? deltaBase.files : files,

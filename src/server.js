@@ -7,6 +7,9 @@ const { loadConfig } = require('./config')
 const { SettingsStore } = require('./settings-store')
 const { JobStore } = require('./job-store')
 const { BridgeClient } = require('./bridge-client')
+const { CalpicoClient } = require('./calpico-client')
+const { AccountManager } = require('./account-manager')
+const { inspectComputerUse } = require('./computer-use')
 const { JobRunner } = require('./job-runner')
 const { TokenStatsEngine } = require('./token-stats')
 const { createMcpHandler } = require('./mcp-handler')
@@ -26,10 +29,32 @@ function createDotStack(overrides = {}) {
   }
   const settingsStore = new SettingsStore(config.settingsFile, config.defaultSettings)
   const jobStore = new JobStore(config.jobsFile, { maxJobs: config.maxJobs, ttlHours: config.jobTtlHours })
-  const bridgeClient = overrides.bridgeClient || new BridgeClient({ host: config.bridgeHost, port: config.bridgePort })
+  const useLegacyBridge = Boolean(overrides.bridgeClient || overrides.bridgePort !== undefined || process.env.DOT_USE_LEGACY_BRIDGE === 'true')
+  const accountManager = overrides.accountManager || new AccountManager({
+    accountsFile: config.accountsFile,
+    codexAuthFile: config.codexAuthFile,
+    legacyMagpieFile: config.magpieStateFile,
+    baseUrl: config.calpicoBaseUrl,
+    fetchImpl: overrides.fetchImpl || globalThis.fetch,
+    watchIntervalMs: overrides.accountWatchIntervalMs ?? (overrides.dataDir ? 0 : 4000),
+  })
+  const bridgeClient = overrides.bridgeClient || (
+    useLegacyBridge
+      ? new BridgeClient({ host: config.bridgeHost, port: config.bridgePort })
+      : new CalpicoClient({
+          accountManager,
+          baseUrl: config.calpicoBaseUrl,
+          fetchImpl: overrides.fetchImpl || globalThis.fetch,
+          ...(overrides.calpicoOptions || {}),
+        })
+  )
+  const computerUseInspector = overrides.computerUseInspector || (() => inspectComputerUse({
+    accountManager,
+    processList: overrides.processList || null,
+  }))
   const tokenStats = new TokenStatsEngine({
     ledgerFile: path.join(config.dataDir, 'token-ledger.json'),
-    magpieStateFile: config.magpieStateFile,
+    magpieStateFile: useLegacyBridge ? config.magpieStateFile : null,
     jobStore,
   })
   const jobRunner = new JobRunner({
@@ -44,13 +69,16 @@ function createDotStack(overrides = {}) {
       probe: () => bridgeClient.checkHealth(),
     },
   })
+  accountManager.on('updated', pubState => {
+    jobRunner._emit('accounts_updated', pubState)
+  })
   const capabilityService = overrides.capabilityService || createCapabilityService({
     cloud: async () => {
       const health = await bridgeClient.checkHealth()
       if (health.ok) {
-        return { status: 'available', evidence: 'verified', message: 'configured cloud channel healthy' }
+        return { status: 'available', evidence: 'verified', message: 'calpico native room channel healthy' }
       }
-      return { status: 'unavailable', evidence: 'probe_failed', message: 'configured cloud channel unreachable' }
+      return { status: 'unavailable', evidence: 'probe_failed', message: health.error || 'cloud channel unreachable' }
     },
     local: () => {
       try {
@@ -65,7 +93,10 @@ function createDotStack(overrides = {}) {
       }
       return { status: 'available', evidence: 'verified', message: 'local workspace and data dir accessible' }
     },
-    gui: null,
+    gui: () => {
+      const cu = computerUseInspector()
+      return { status: cu.status, evidence: cu.evidence, message: cu.message }
+    },
   })
   const handleMcp = createMcpHandler({
     jobRunner,
@@ -75,6 +106,8 @@ function createDotStack(overrides = {}) {
     bridgeClient,
     magpieStateFile: config.magpieStateFile,
     capabilityService,
+    accountManager,
+    computerUseInspector,
   })
 
   // MCP HTTP Server: strictly serves /mcp for local MCP clients (blocks cross-origin browser CSRF & DNS rebinding)
@@ -173,7 +206,17 @@ function createDotStack(overrides = {}) {
   })
 
   const uiServer = config.uiEnabled
-    ? createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsStore, tokenStats, capabilityService })
+    ? createUiServer({
+        config,
+        bridgeClient,
+        jobRunner,
+        jobStore,
+        settingsStore,
+        tokenStats,
+        capabilityService,
+        accountManager,
+        computerUseInspector,
+      })
     : null
 
   async function start() {
@@ -204,6 +247,7 @@ function createDotStack(overrides = {}) {
   }
 
   async function stop(reason = 'server shutting down') {
+    accountManager.stop()
     jobRunner.cancelAll(reason)
     const closes = []
     if (mcpServer.listening) {
@@ -219,6 +263,7 @@ function createDotStack(overrides = {}) {
     config,
     settingsStore,
     jobStore,
+    accountManager,
     bridgeClient,
     jobRunner,
     capabilityService,

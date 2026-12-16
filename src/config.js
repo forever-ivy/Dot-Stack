@@ -92,7 +92,7 @@ function normalizeDefaultCount(val, fallback = 'auto') {
   if (val === undefined || val === null || val === '') return fallback
   if (String(val).trim().toLowerCase() === 'auto') return 'auto'
   const n = Number(val)
-  if (Number.isInteger(n) && n >= 1 && n <= 4) return n
+  if (Number.isInteger(n) && n >= 0 && n <= 6) return n
   return fallback
 }
 
@@ -175,7 +175,13 @@ function loadConfig(overrides = {}) {
   const env = { ...dotEnv, ...process.env, ...(overrides.env || {}) }
 
   const dataDir = path.resolve(expandHome(overrides.dataDir || env.DOT_DATA_DIR || '~/.dot-stack'))
-  const magpieStateFile = path.resolve(expandHome(overrides.magpieStateFile || env.MAGPIE_STATE_FILE || '~/.config/magpie/codex-aeon-state.json'))
+  const isHermeticTestDir = Boolean(overrides.dataDir)
+  const magpieStateFile = overrides.magpieStateFile !== undefined
+    ? (overrides.magpieStateFile ? path.resolve(expandHome(overrides.magpieStateFile)) : null)
+    : (isHermeticTestDir ? null : path.resolve(expandHome(env.MAGPIE_STATE_FILE || '~/.config/magpie/codex-aeon-state.json')))
+  const codexAuthFile = overrides.codexAuthFile !== undefined
+    ? (overrides.codexAuthFile ? path.resolve(expandHome(overrides.codexAuthFile)) : null)
+    : (isHermeticTestDir ? null : path.resolve(expandHome(env.CODEX_AUTH_PATH || '~/.codex/auth.json')))
 
   const config = {
     repoRoot,
@@ -186,11 +192,14 @@ function loadConfig(overrides = {}) {
     uiPort: overrides.uiPort ?? parseIntOpt(env.DOT_UI_PORT, 14328, { min: 0, max: 65535 }),
     bridgeHost: overrides.bridgeHost || env.DOT_BRIDGE_HOST || '127.0.0.1',
     bridgePort: overrides.bridgePort ?? parseIntOpt(env.DOT_BRIDGE_PORT, 14326, { min: 1, max: 65535 }),
+    calpicoBaseUrl: overrides.calpicoBaseUrl || env.DOT_CALPICO_BASE_URL || 'https://chatgpt.com/backend-api',
     dataDir,
     jobsFile: overrides.jobsFile || path.join(dataDir, 'jobs.json'),
     settingsFile: overrides.settingsFile || path.join(dataDir, 'settings.json'),
     presetsFile: overrides.presetsFile || path.join(dataDir, 'presets.json'),
     cliMapsFile: overrides.cliMapsFile || path.join(dataDir, 'cli-maps.json'),
+    accountsFile: overrides.accountsFile || path.join(dataDir, 'accounts.json'),
+    codexAuthFile,
     magpieStateFile,
     maxBodyBytes: overrides.maxBodyBytes ?? parseIntOpt(env.DOT_MAX_BODY_BYTES, 2 * 1024 * 1024, { min: 1024, max: 64 * 1024 * 1024 }),
     maxJobs: overrides.maxJobs ?? parseIntOpt(env.DOT_MAX_JOBS, 50, { min: 5, max: 1000 }),

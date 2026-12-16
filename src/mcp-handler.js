@@ -27,7 +27,7 @@ function buildToolDefinitions(settingsStore, presetsFile) {
   return [
     {
       name: 'dot_delegate_async',
-      description: `Submit a coding or analysis task to ChatGPT Dot with 1–4 subagents. Pass wait_seconds=30 (up to 60) to get the completed answer & diffs in a single tool call; if still running, continue with dot_job(job_id, wait_seconds=45). Use dot_apply / dot_revert to write or roll back changes safely.${panelHint}`,
+      description: `Submit a coding or analysis task to ChatGPT Dot (1–6 GPT-6.3 Astra subagents). Pass wait_seconds=120 to get the completed answer & diffs in a single call; if still running, keep polling dot_job(job_id, wait_seconds=90) before answering. IMPORTANT: If you asked the user a clarifying question (including request_user_input_async), WAIT for the user's reply before calling dot_delegate_async — or if the user's reply changes your earlier assumption, call dot_delegate_async(count=1) again with the clarified requirement.${panelHint}`,
       inputSchema: {
         type: 'object',
         required: ['prompt'],
@@ -98,9 +98,9 @@ function buildToolDefinitions(settingsStore, presetsFile) {
           },
           count: {
             type: 'integer',
-            minimum: 1,
-            maximum: 4,
-            description: 'Number of parallel subagents (1–4).',
+            minimum: 0,
+            maximum: 6,
+            description: 'Dot routing mode: 1 = Mode A (![n]<effort>: 1 Astra main + 1 Low companion, continues active main unless new_session=true); 2–6 = Mode B (!2–!6: N parallel independent Astra mains); 0 = direct outer Dot chat without !.',
           },
           model: { type: 'string', default: s.default_model },
           effort: {
@@ -144,6 +144,10 @@ function buildToolDefinitions(settingsStore, presetsFile) {
             type: 'string',
             description: 'Short conversation/project identifier so Dot-Stack automatically routes follow-ups to the right original conversation.',
           },
+          request_id: {
+            type: 'string',
+            description: 'Optional caller idempotency key. Re-submitting the same request_id returns the existing job without spawning a duplicate upstream turn.',
+          },
           new_session: {
             type: 'boolean',
             default: false,
@@ -156,9 +160,9 @@ function buildToolDefinitions(settingsStore, presetsFile) {
           wait_seconds: {
             type: 'integer',
             minimum: 0,
-            maximum: 60,
+            maximum: 180,
             default: 0,
-            description: 'Optional inline wait (0–60s). Set e.g. 30–45 so fast tasks return full results in 1 single tool call without extra dot_job polling.',
+            description: 'Optional inline wait (0–180s). Pass 90–120 so 1–2 min Dot subagent tasks return full results in a single tool call; if still running, poll dot_job until status is "done" before answering.',
           },
           include_full_content: {
             type: 'boolean',
@@ -197,9 +201,9 @@ function buildToolDefinitions(settingsStore, presetsFile) {
           wait_seconds: {
             type: 'integer',
             minimum: 0,
-            maximum: 60,
+            maximum: 180,
             default: 0,
-            description: 'Optional long-poll wait (0–60s). Recommended: 30.',
+            description: 'Optional long-poll wait (0–180s). Recommended: 90. Keep calling dot_job until status !== "running" — never answer the user while Dot is still running.',
           },
           include_full_content: {
             type: 'boolean',
@@ -270,7 +274,7 @@ function buildToolDefinitions(settingsStore, presetsFile) {
     },
     {
       name: 'dot_cancel',
-      description: 'Cancel a currently running Dot job by job_id and abort its upstream cloud stream immediately.',
+      description: 'Cancel a running Dot job locally by job_id. Note: once upstream generation has started, cancelling closes the local wait loop without refunding upstream quota — do not cancel and immediately resend purely to hurry a running turn.',
       inputSchema: {
         type: 'object',
         required: ['job_id'],
@@ -295,7 +299,7 @@ function buildToolDefinitions(settingsStore, presetsFile) {
           },
           default_count: {
             type: 'string',
-            enum: ['auto', '1', '2', '3', '4'],
+            enum: ['auto', '0', '1', '2', '3', '4', '5', '6'],
           },
           default_model: { type: 'string' },
           default_mode: { type: 'string', enum: VALID_SETTING_MODES },
@@ -363,14 +367,28 @@ function collectRecentAlerts(jobStore) {
   }
 }
 
-function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile, bridgeClient = null, magpieStateFile = null, capabilityService = null }) {
+function createMcpHandler({
+  jobRunner,
+  jobStore,
+  settingsStore,
+  presetsFile,
+  bridgeClient = null,
+  magpieStateFile = null,
+  capabilityService = null,
+  accountManager = null,
+  computerUseInspector = null,
+}) {
   async function buildDiagnostics() {
     const settings = settingsStore.get()
     const bridge = bridgeClient ? await bridgeClient.checkHealth() : null
-    const credentials = magpieStateFile ? readCredentialStatus(magpieStateFile) : { available: false }
+    const credentials = accountManager
+      ? accountManager.getCredentialStatus()
+      : (magpieStateFile ? readCredentialStatus(magpieStateFile) : { available: false })
+    const computerUse = typeof computerUseInspector === 'function' ? computerUseInspector() : null
     return {
       bridge,
       credentials,
+      ...(computerUse ? { computer_use: computerUse } : {}),
       queue: {
         running: jobStore.countRunning(),
         max_concurrency: settings.max_concurrency,
@@ -458,7 +476,8 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile, bri
               matched_session_reason: formatted.matched_session_reason,
               packing_report: formatted.packing_report,
               ...(waitSec > 0 ? { progress: formatted.progress, agents: formatted.agents } : {}),
-              hint: 'Call dot_job(job_id, wait_seconds=30) to wait cleanly. When diffs are ready, review them and call dot_apply(job_id) (or dot_revert(job_id) to undo).',
+              must_wait: true,
+              hint: 'Dot subagents are STILL RUNNING. DO NOT answer the user yet — call dot_job(job_id, wait_seconds=90) repeatedly until status is "done".',
             }),
           }
         } catch (err) {
@@ -502,6 +521,10 @@ function createMcpHandler({ jobRunner, jobStore, settingsStore, presetsFile, bri
           return { jsonrpc: '2.0', id, result: textResult({ status: 'unknown', job_id: args.job_id }) }
         }
         const formatted = jobRunner.formatJob(job, { includeFullContent: args.include_full_content })
+        if (formatted && formatted.status === 'running') {
+          formatted.must_wait = true
+          formatted.hint = 'Dot subagents are STILL RUNNING. DO NOT answer the user yet — call dot_job(job_id, wait_seconds=90) again until status is "done".'
+        }
         return { jsonrpc: '2.0', id, result: textResult(formatted) }
       }
 

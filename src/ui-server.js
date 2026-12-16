@@ -129,7 +129,17 @@ function readCredentialStatus(magpieStateFile) {
   }
 }
 
-function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsStore, tokenStats = null, capabilityService = null }) {
+function createUiServer({
+  config,
+  bridgeClient,
+  jobRunner,
+  jobStore,
+  settingsStore,
+  tokenStats = null,
+  capabilityService = null,
+  accountManager = null,
+  computerUseInspector = null,
+}) {
   const uiDir = path.resolve(config.repoRoot, 'ui')
   const sseClients = new Set()
 
@@ -162,6 +172,7 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
   const server = http.createServer(async (req, res) => {
     const isMutatingWithJson =
       ((req.method === 'PATCH' || req.method === 'POST') && (req.url || '').startsWith('/api/settings')) ||
+      (req.method === 'POST' && (req.url || '').startsWith('/api/accounts/')) ||
       (req.method === 'PATCH' && /^\/api\/jobs\/[0-9a-f-]+(?:\?|$)/i.test(req.url || '')) ||
       (req.method === 'POST' && (
         (req.url || '') === '/api/jobs' ||
@@ -239,12 +250,17 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
     // State & health
     if (req.method === 'GET' && pathname === '/api/state') {
       const [bridge, models] = await Promise.all([
-        bridgeClient.checkHealth(),
-        bridgeClient.getModels(),
+        bridgeClient ? bridgeClient.checkHealth() : Promise.resolve({ ok: false }),
+        bridgeClient ? bridgeClient.getModels() : Promise.resolve([]),
       ])
-      const creds = readCredentialStatus(config.magpieStateFile)
+      const creds = accountManager
+        ? accountManager.getCredentialStatus()
+        : readCredentialStatus(config.magpieStateFile)
+      const accountsState = accountManager ? accountManager.getPublicState() : null
+      const computerUse = typeof computerUseInspector === 'function' ? computerUseInspector() : null
       return sendJson(res, 200, {
         version: pkg.version,
+        channel: bridge?.details?.provider || 'calpico-native',
         mcp_port: config.mcpPort,
         ui_port: config.uiPort,
         bridge_port: config.bridgePort,
@@ -256,7 +272,96 @@ function createUiServer({ config, bridgeClient, jobRunner, jobStore, settingsSto
         running_count: jobStore.countRunning(),
         settings: settingsStore.get(),
         credentials: creds,
+        accounts: accountsState,
+        computer_use: computerUse,
       })
+    }
+
+    // Accounts & Live Quota Management
+    if (req.method === 'GET' && pathname === '/api/accounts') {
+      if (!accountManager) return sendJson(res, 200, { selection_mode: 'auto', accounts: [] })
+      return sendJson(res, 200, accountManager.getPublicState())
+    }
+
+    if (req.method === 'POST' && pathname === '/api/accounts/sync') {
+      if (!accountManager) return sendJson(res, 400, { error: 'Account manager not enabled' })
+      try {
+        const syncRes = accountManager.syncLocalAuth({ force: true })
+        await accountManager.refreshQuota().catch(() => null)
+        const state = accountManager.getPublicState()
+        jobRunner._emit('accounts_updated', state)
+        return sendJson(res, 200, { ok: true, synced: syncRes.synced, state })
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message })
+      }
+    }
+
+    if (req.method === 'POST' && pathname === '/api/accounts/select') {
+      if (!accountManager) return sendJson(res, 400, { error: 'Account manager not enabled' })
+      try {
+        const raw = await readBodyWithLimit(req, 32 * 1024)
+        const body = raw ? JSON.parse(raw) : {}
+        const state = accountManager.selectAccount({
+          mode: body.mode,
+          accountId: body.account_id || body.accountId || null,
+        })
+        accountManager.refreshQuota().catch(() => {})
+        jobRunner._emit('accounts_updated', state)
+        return sendJson(res, 200, { ok: true, state })
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message })
+      }
+    }
+
+    if (req.method === 'POST' && pathname === '/api/accounts/import') {
+      if (!accountManager) return sendJson(res, 400, { error: 'Account manager not enabled' })
+      try {
+        const raw = await readBodyWithLimit(req, 256 * 1024)
+        const body = raw ? JSON.parse(raw) : {}
+        const out = accountManager.addManualAccount({
+          input: body.input,
+          label: body.label || '',
+          pin: Boolean(body.pin),
+        })
+        await accountManager.refreshQuota(out.added_id).catch(() => null)
+        const state = accountManager.getPublicState()
+        jobRunner._emit('accounts_updated', state)
+        return sendJson(res, 200, { ok: true, added_id: out.added_id, state })
+      } catch (err) {
+        const status = err.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400
+        return sendJson(res, status, { error: err.message })
+      }
+    }
+
+    if (req.method === 'POST' && pathname === '/api/accounts/quota') {
+      if (!accountManager) return sendJson(res, 400, { error: 'Account manager not enabled' })
+      try {
+        const raw = await readBodyWithLimit(req, 16 * 1024)
+        const body = raw ? JSON.parse(raw) : {}
+        if (body.all) {
+          const state = await accountManager.refreshAllQuotas()
+          jobRunner._emit('accounts_updated', state)
+          return sendJson(res, 200, { ok: true, state })
+        }
+        const quota = await accountManager.refreshQuota(body.account_id || null)
+        const state = accountManager.getPublicState()
+        jobRunner._emit('accounts_updated', state)
+        return sendJson(res, 200, { ok: true, quota, state })
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message })
+      }
+    }
+
+    if (req.method === 'DELETE' && pathname.startsWith('/api/accounts/')) {
+      if (!accountManager) return sendJson(res, 400, { error: 'Account manager not enabled' })
+      try {
+        const targetId = decodeURIComponent(pathname.slice('/api/accounts/'.length))
+        const state = accountManager.removeAccount(targetId)
+        jobRunner._emit('accounts_updated', state)
+        return sendJson(res, 200, { ok: true, state })
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message })
+      }
     }
 
     // Settings

@@ -223,6 +223,45 @@ class TokenStatsEngine {
     if (added) this._saveLedger()
   }
 
+  recordCompletedJob(job) {
+    if (!job || job.status !== 'done' || !job.finishedAt) return null
+    // If magpieStateFile is actively used and has a matching recent upstream record, let syncUpstream handle it
+    this.syncUpstream()
+    if (job.tokenUsage && job.tokenUsage.total_tokens > 0) return job.tokenUsage
+    const estKey = `est|${job.id}`
+    if (this.entries.has(estKey)) return job.tokenUsage || null
+    const finTs = Date.parse(job.finishedAt) || Date.now()
+    const startTs = Date.parse(job.startedAt || job.createdAt || '') || finTs
+    const inBytes = (job.packingReport?.total_bytes || 0) + Buffer.byteLength(job.prompt || '')
+    const outBytes = Buffer.byteLength(job.result?.summary || '')
+    const inputTokens = Math.max(32, Math.round(inBytes / 3.4))
+    const outputTokens = Math.max(16, Math.round(outBytes / 3.4))
+    const firstEffort = String(job.result?.requestedEffort || job.args?.effort || 'persistent').split('/')[0]
+    const est = normalizeEntry({
+      at: job.finishedAt,
+      model: job.result?.model || job.args?.model || 'gpt-6.3-astra',
+      requestedModel: job.args?.model || 'gpt-6.3-astra',
+      requestedEffort: firstEffort,
+      usageSource: 'estimated',
+      source: 'job_estimate',
+      channel: 'delegate',
+      durationMs: Math.max(0, finTs - startTs),
+      agentsSeen: (Array.isArray(job.agents) && job.agents.length) || job.args?.count || 1,
+      inputTokens,
+      cachedInputTokens: 0,
+      outputTokens,
+      reasoningOutputTokens: 0,
+      jobId: job.id,
+    })
+    if (est) {
+      est.key = estKey
+      this.entries.set(estKey, est)
+      job.tokenUsage = summarizeJobEntries([est])
+      this._saveLedger()
+    }
+    return job.tokenUsage || null
+  }
+
   getJobUsage(job) {
     if (!job) return null
     if (job.tokenUsage) return job.tokenUsage
