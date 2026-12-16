@@ -129,7 +129,12 @@ function extractExportSignatures(content, ext) {
 
 function walkSkillDirectory(skillDir, { maxEntries = 80 } = {}) {
   const files = []
-  function walk(cur) {
+  const visitedDirs = new Set()
+  try {
+    visitedDirs.add(fs.realpathSync(skillDir))
+  } catch {}
+
+  function walk(cur, logicalRelBase = '') {
     if (files.length >= maxEntries) return
     let entries
     try {
@@ -142,20 +147,41 @@ function walkSkillDirectory(skillDir, { maxEntries = 80 } = {}) {
       if (files.length >= maxEntries) return
       if (ent.name.startsWith('.')) continue
       const full = path.join(cur, ent.name)
-      if (ent.isDirectory()) {
+      const rel = logicalRelBase ? `${logicalRelBase}/${ent.name}` : ent.name
+
+      let isDir = ent.isDirectory()
+      let isFile = ent.isFile()
+      let st = null
+      if (ent.isSymbolicLink()) {
+        try {
+          st = fs.statSync(full)
+          isDir = st.isDirectory()
+          isFile = st.isFile()
+        } catch {
+          continue
+        }
+      }
+
+      if (isDir) {
         if (IGNORED_SUBDIRS.has(ent.name)) continue
-        walk(full)
-      } else if (ent.isFile()) {
-        const rel = path.relative(skillDir, full).replace(/\\/g, '/')
+        try {
+          const realSub = fs.realpathSync(full)
+          if (visitedDirs.has(realSub)) continue
+          visitedDirs.add(realSub)
+        } catch {
+          continue
+        }
+        walk(full, rel)
+      } else if (isFile) {
         if (rel === 'SKILL.md') continue
         try {
-          const st = fs.statSync(full)
-          files.push({ full, rel, size: st.size, ext: path.extname(ent.name).toLowerCase() })
+          const stat = st || fs.statSync(full)
+          files.push({ full, rel, size: stat.size, ext: path.extname(ent.name).toLowerCase() })
         } catch {}
       }
     }
   }
-  walk(skillDir)
+  walk(skillDir, '')
   return files
 }
 

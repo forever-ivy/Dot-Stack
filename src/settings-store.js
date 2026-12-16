@@ -140,6 +140,18 @@ class SettingsStore {
       }
       next.anti_downgrade_retry = patch.anti_downgrade_retry
     }
+    if (patch.auto_failover_account !== undefined) {
+      if (typeof patch.auto_failover_account !== 'boolean') {
+        throw new Error('auto_failover_account must be a boolean')
+      }
+      next.auto_failover_account = patch.auto_failover_account
+    }
+    if (patch.auto_shard_rooms !== undefined) {
+      if (typeof patch.auto_shard_rooms !== 'boolean') {
+        throw new Error('auto_shard_rooms must be a boolean')
+      }
+      next.auto_shard_rooms = patch.auto_shard_rooms
+    }
     if (patch.allowed_roots !== undefined) {
       if (patch.allowed_roots === null) {
         next.allowed_roots = null

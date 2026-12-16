@@ -342,6 +342,15 @@ function allocateUniqueName(relPath, baseCounts, usedNames) {
   return candidate
 }
 
+const IMAGE_MIME_BY_EXT = Object.freeze({
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+})
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024
+
 async function packWorkspaceContext({
   workspaceRoot,
   prompt = '',
@@ -349,6 +358,7 @@ async function packWorkspaceContext({
   skillSearchDirs = null,
   autoDetectSkills = true,
   editablePaths = [],
+  editableDirs = [],
   editableFromGit = false,
   readonlyPaths = [],
   readonlyGlobs = [],
@@ -356,6 +366,7 @@ async function packWorkspaceContext({
   includeGitDiff = false,
   includeRepoMap = false,
   mediaPaths = [],
+  imagePaths = [],
   commandOutputs = [],
   maxTotalBytes = SAFE_TOTAL_BYTES,
   mediaTimeoutMs = 25000,
@@ -374,12 +385,14 @@ async function packWorkspaceContext({
     workspaceRoot ||
     packedSkills.items.length ||
     editablePaths.length ||
+    editableDirs.length ||
     editableFromGit ||
     readonlyPaths.length ||
     readonlyGlobs.length ||
     includeGitDiff ||
     includeRepoMap ||
     mediaPaths.length ||
+    imagePaths.length ||
     commandOutputs.length
   )
 
@@ -391,10 +404,12 @@ async function packWorkspaceContext({
     }
     return {
       files: inlineFiles,
+      imageItems: [],
       workspaceRoot: null,
       localFileMap: null,
       sentFileHashes: Object.keys(sentFileHashes).length ? sentFileHashes : null,
       editableSlotNames: slotNames,
+      editableDirPrefixes: [],
       readonlySlotNames: [],
       sourcePaths: slotNames,
       skillNotice: '',
@@ -402,8 +417,8 @@ async function packWorkspaceContext({
     }
   }
 
-  if ((editablePaths.length || editableFromGit || readonlyPaths.length || readonlyGlobs.length || includeGitDiff || includeRepoMap || mediaPaths.length) && !realRoot) {
-    throw new Error('workspace_root is required when using editable_paths, editable_from_git, readonly_paths, readonly_globs, media_paths, include_git_diff, or include_repo_map')
+  if ((editablePaths.length || editableDirs.length || editableFromGit || readonlyPaths.length || readonlyGlobs.length || includeGitDiff || includeRepoMap || mediaPaths.length || imagePaths.length) && !realRoot) {
+    throw new Error('workspace_root is required when using editable_paths, editable_dirs, editable_from_git, readonly_paths, readonly_globs, media_paths, image_paths, include_git_diff, or include_repo_map')
   }
 
   const effectiveEditableInputs = [...editablePaths]
@@ -422,14 +437,72 @@ async function packWorkspaceContext({
   const readonlyItems = []
   const seenAbs = new Set()
 
-  // Resolve editable paths (highest priority, never truncated, kept as individual files)
+  // Resolve editable paths & editable directories (allowing brand-new files created by Dot inside authorized directories)
   const resolvedEditable = []
+  const editableDirSet = new Set()
+  const addAuthorizedDir = rawDir => {
+    const info = resolveInsideWorkspace(realRoot, rawDir, { allowMissing: true })
+    const normRel = info.relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    editableDirSet.add(normRel) // '' means workspaceRoot itself
+    if (fs.existsSync(info.absPath) && fs.statSync(info.absPath).isDirectory()) {
+      const globPat = normRel ? `${normRel}/**` : '**'
+      const subMatches = expandWorkspaceGlobs(realRoot, [globPat], { maxMatches: 10 })
+      for (const subRel of subMatches) {
+        if (resolvedEditable.length >= 16) break
+        const subInfo = resolveInsideWorkspace(realRoot, subRel, { allowMissing: false })
+        if (seenAbs.has(subInfo.absPath)) continue
+        seenAbs.add(subInfo.absPath)
+        const snap = readTextSnapshot(subInfo.absPath, { allowMissing: false })
+        resolvedEditable.push({ ...subInfo, content: snap.content, missing: false })
+      }
+    }
+  }
+
+  for (const d of editableDirs) {
+    if (typeof d === 'string' && d.trim()) addAuthorizedDir(d.trim())
+  }
+
   for (const p of effectiveEditableInputs) {
-    const info = resolveInsideWorkspace(realRoot, p, { allowMissing: true })
+    const rawStr = String(p || '').trim()
+    if (!rawStr) continue
+    const looksLikeDirHint = /[\\/]$/.test(rawStr)
+    const info = resolveInsideWorkspace(realRoot, rawStr, { allowMissing: true })
+    const existsAsDir = fs.existsSync(info.absPath) && fs.statSync(info.absPath).isDirectory()
+    if (looksLikeDirHint || existsAsDir) {
+      addAuthorizedDir(rawStr)
+      continue
+    }
     if (seenAbs.has(info.absPath)) continue
     seenAbs.add(info.absPath)
     const snap = readTextSnapshot(info.absPath, { allowMissing: true })
     resolvedEditable.push({ ...info, content: snap.content, missing: snap.missing })
+  }
+  const editableDirPrefixes = [...editableDirSet]
+
+  // Resolve local visual inspection images (PNG / JPG / WebP / GIF)
+  const imageItems = []
+  const seenImgAbs = new Set()
+  for (const imgInput of imagePaths.slice(0, 8)) {
+    const info = resolveInsideWorkspace(realRoot, imgInput, { allowMissing: false })
+    if (seenImgAbs.has(info.absPath)) continue
+    seenImgAbs.add(info.absPath)
+    const st = fs.statSync(info.absPath)
+    if (!st.isFile()) throw new Error(`Image path is not a file: ${imgInput}`)
+    const ext = path.extname(info.absPath).toLowerCase()
+    const mimeType = IMAGE_MIME_BY_EXT[ext]
+    if (!mimeType) {
+      throw new Error(`Unsupported image extension "${ext}" for ${imgInput}. Supported: .png, .jpg, .jpeg, .webp, .gif`)
+    }
+    if (st.size > MAX_IMAGE_BYTES) {
+      throw new Error(`Image "${info.relPath}" (${(st.size / (1024 * 1024)).toFixed(1)} MB) exceeds 12 MB limit`)
+    }
+    imageItems.push({
+      absPath: info.absPath,
+      relPath: info.relPath.replace(/\\/g, '/'),
+      name: path.basename(info.absPath),
+      mimeType,
+      bytes: st.size,
+    })
   }
 
   // Resolve readonly paths (also gracefully expands directory paths into non-binary text files)
@@ -660,6 +733,7 @@ async function packWorkspaceContext({
   const packingReport = {
     workspace_root: realRoot,
     editable_count: editableItems.length,
+    editable_dirs: editableDirPrefixes,
     readonly_count: resolvedReadonly.length,
     bundled_readonly_count: bundledReadonlyCount,
     sent_slots: finalFiles.length,
@@ -669,16 +743,23 @@ async function packWorkspaceContext({
     included_repo_map: Boolean(includeRepoMap && evidenceItems.some(i => i.name.includes('repo_map'))),
     media_probed: mediaProbed,
     media_cache_hits: mediaCacheHits,
+    images_attached: imageItems.map(img => ({
+      name: img.name,
+      rel_path: img.relPath,
+      kb: Math.round((img.bytes / 1024) * 10) / 10,
+    })),
     skills_loaded: packedSkills.skillsLoaded,
     truncated,
   }
 
   return {
     files: finalFiles,
+    imageItems,
     workspaceRoot: realRoot,
-    localFileMap: Object.keys(localFileMap).length ? localFileMap : null,
+    localFileMap: (Object.keys(localFileMap).length || editableDirPrefixes.length) ? localFileMap : null,
     sentFileHashes: Object.keys(sentFileHashes).length ? sentFileHashes : null,
     editableSlotNames,
+    editableDirPrefixes,
     readonlySlotNames,
     sourcePaths,
     skillNotice: packedSkills.skillNotice,

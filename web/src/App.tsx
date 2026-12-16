@@ -115,6 +115,8 @@ interface JobDetail {
     delta_saved_kb?: number
     media_probed?: { name: string; ok: boolean }[]
     media_cache_hits?: number
+    images_attached?: { name: string; rel_path: string; kb: number }[]
+    editable_dirs?: string[]
     skills_loaded?: { name: string; scope: string; bytes: number; included_files?: string[] }[]
   } | null
   token_usage?: {
@@ -136,6 +138,8 @@ interface JobDetail {
     reused_role_chains?: number
     dot_header?: string
     session_mode?: string
+    artifacts?: { name: string; path: string; mime_type: string; bytes: number }[]
+    patch_warnings?: string[]
   } | null
   error?: string | null
   error_code?: string | null
@@ -608,6 +612,19 @@ export function App() {
     }
   }
 
+  const handleToggleGatewayReady = async (accountId: string, ready: boolean) => {
+    try {
+      const res = await api<{ state: AccountsState }>(`/api/accounts/${encodeURIComponent(accountId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ gateway_ready: ready }),
+      })
+      if (res.state) setAccountsState(res.state)
+      showToast(ready ? '已标记该号已配置 Dot 网关指令' : '已取消网关标记')
+    } catch (err: any) {
+      showToast(err.message)
+    }
+  }
+
   const handleRevert = async () => {
     if (!selectedJobId) return
     setApplying(true)
@@ -955,14 +972,14 @@ export function App() {
     '   - 凡涉及**方案规划、架构审查、编写/新增/修改业务代码、排查修复 Bug**，**必须全程交由 `dot_delegate_async` 让 Dot 产出方案与代码 Diff**。',
     '   - **严禁**你在未调 Dot、或在等待 `dot_job`（`status === "running"`）期间，自己在本地另起炉灶手写代码实现、自己改文件反复调试。唯一例外：用户明确说“不用走 dot，你直接改”。',
     '2. **你在本地只负责 3 件轻活**：',
-    '   - **派发前轻取证（≤3 步）**：用 `ls / rg / git status` 确认路径，传 `workspace_root` + `editable_paths`（支持新目录新文件路径）+ `readonly_paths`，**绝不把大段源码全文贴进参数**；若任务涉及任何本地 Skill（如 `paper-storybook` 等），**必须传入 `skills: ["<skill-name>"]`**（同时把已有范例文件加入 `readonly_paths`），让 Dot 自动加载完整 `SKILL.md` 与引擎库规范；',
-    '   - **落盘应用**：收到 Dot 返回的 `diffs` 后调 `dot_apply(job_id)` 原子写盘（回退用 `dot_revert(job_id)`）；',
-    '   - **跑测试与回传报错**：落盘后在本地运行编译/测试命令；**若测试报错，禁止自己瞎改代码调试**，把精简报错栈放入 `command_outputs` 调 `dot_delegate_async(count: 1)` 续聊让 Dot 修复（最多回炉 2 轮）。',
+    '   - **派发前轻取证（≤3 步）**：用 `ls / rg / git status` 确认路径，传 `workspace_root` + `editable_paths`（若允许 Dot 在某目录下自由拆建未知新文件，传 `editable_dirs: ["path/to/dir"]`）+ `readonly_paths`，**绝不把大段源码全文贴进参数**；若有截图/抓帧/UI 设计稿需要视觉质检，传 `image_paths: ["a.png"]`；若涉及本地 Skill（如 `paper-storybook` 等），**必传 `skills: ["<skill-name>"]`**；',
+    '   - **落盘应用**：收到 Dot 返回的 `diffs`（支持 `<dot_edit>` 全文与 `<dot_patch>` 局部补丁及房间回传附件）后调 `dot_apply(job_id)` 原子写盘（回退用 `dot_revert(job_id)`）；',
+    '   - **跑测试与回传报错**：落盘后在本地运行编译/测试/抓帧命令；**若测试报错或视觉不达标，禁止自己瞎改代码调试**，把精简报错栈放入 `command_outputs`（或抓帧放入 `image_paths`）调 `dot_delegate_async(count: 1)` 续聊让 Dot 修复（最多回炉 2 轮）。',
     '',
     '# 调用与调度规则',
     '1. **澄清门禁**：若需向用户提问澄清（含 `request_user_input_async`），**必须等拿到用户回复后再调 `dot_delegate_async`**；若用户回复改变了此前假设，立刻调 `dot_delegate_async(count: 1)` 续聊追发给 Dot。',
     '2. **子代理模式（自动编码 `!<[n]><[2-6]><[L|Me|H|X|M|U|P]>`）**：`count: 1` 单主力推进与续聊（切新话题或升档位传 `new_session: true`）；`count: 2`～`6` 多主力并行盲审；`count: 0` 普通直聊；桌面/已登录 Chrome 操作先查 `dot_capabilities` 确认 `gui.status === "available"` 后交给 Dot Computer Use。',
-    '3. **等待与熔断**：每次必传唯一 `request_id` 与 `wait_seconds: 120`；返回 `running` 时**只准继续调 `dot_job(job_id, wait_seconds: 90)` 等待，严禁边等边自己写代码或提前抢答**。遇 `NATIVE_QUOTA_EXHAUSTED` / `NATIVE_AUTH` / `ROOT_NOT_ALLOWED` 立即停手提示用户去 `http://127.0.0.1:14328` 切号或授权目录。',
+    '3. **防 RPC 超时丢 `job_id` 与熔断**：首次调用必传唯一 `request_id` 与 `wait_seconds: 40`（安全低于客户端 60s RPC 超时线）；返回 `running` 时**只准继续调 `dot_job(job_id, wait_seconds: 50)` 循环等待直至 `done`，严禁边等边自己写代码或提前抢答**。遇 `NATIVE_QUOTA_EXHAUSTED` / `NATIVE_AUTH` / `ROOT_NOT_ALLOWED` 立即停手提示用户去 `http://127.0.0.1:14328` 处理。',
   ].join('\n')
 
   return (
@@ -1485,11 +1502,15 @@ export function App() {
               accountsState={accountsState}
               computerUse={computerUse}
               allowedRoots={settings?.allowed_roots ?? null}
+              autoFailoverAccount={settings?.auto_failover_account !== false}
+              autoShardRooms={settings?.auto_shard_rooms !== false}
               onSyncLocal={handleSyncLocalAccount}
               onSelectAccount={handleSelectAccount}
               onRefreshQuota={handleRefreshQuota}
               onImportAccount={handleImportAccount}
               onRemoveAccount={handleRemoveAccount}
+              onToggleGatewayReady={handleToggleGatewayReady}
+              onPatchSettings={patchSettings}
               onUpdateAllowedRoots={roots => patchSettings({ allowed_roots: roots })}
             />
           ) : activeView === 'analytics' ? (
@@ -1608,6 +1629,16 @@ export function App() {
                             ? `${(selectedJob.packing_report.editable_count || 0) + (selectedJob.packing_report.readonly_count || 0)} 文件(合并) · ${selectedJob.packing_report.total_kb} KB`
                             : `${selectedJob.packing_report.sent_slots} 文件 · ${selectedJob.packing_report.total_kb} KB`}
                         </span>
+                        {selectedJob.packing_report.images_attached?.length ? (
+                          <Badge variant="secondary" className="text-[11px]">
+                            含 {selectedJob.packing_report.images_attached.length} 张审校图
+                          </Badge>
+                        ) : null}
+                        {selectedJob.result?.artifacts?.length ? (
+                          <Badge variant="emerald" className="text-[11px]">
+                            已存 {selectedJob.result.artifacts.length} 个附件产物
+                          </Badge>
+                        ) : null}
                         {selectedJob.packing_report.skills_loaded?.length ? (
                           <Badge variant="emerald" className="font-mono text-[11px]">
                             Skill: {selectedJob.packing_report.skills_loaded.map(s => s.name).join(', ')}

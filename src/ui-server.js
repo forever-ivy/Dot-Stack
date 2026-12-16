@@ -173,7 +173,7 @@ function createUiServer({
   const server = http.createServer(async (req, res) => {
     const isMutatingWithJson =
       ((req.method === 'PATCH' || req.method === 'POST') && (req.url || '').startsWith('/api/settings')) ||
-      (req.method === 'POST' && (req.url || '').startsWith('/api/accounts/')) ||
+      ((req.method === 'POST' || req.method === 'PATCH') && (req.url || '').startsWith('/api/accounts/')) ||
       (req.method === 'PATCH' && /^\/api\/jobs\/[0-9a-f-]+(?:\?|$)/i.test(req.url || '')) ||
       (req.method === 'POST' && (
         (req.url || '') === '/api/jobs' ||
@@ -353,6 +353,25 @@ function createUiServer({
         const state = accountManager.getPublicState()
         jobRunner._emit('accounts_updated', state)
         return sendJson(res, 200, { ok: true, quota, state })
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message })
+      }
+    }
+
+    if (req.method === 'PATCH' && pathname.startsWith('/api/accounts/')) {
+      if (!accountManager) return sendJson(res, 400, { error: 'Account manager not enabled' })
+      try {
+        const targetId = decodeURIComponent(pathname.slice('/api/accounts/'.length))
+        const raw = await readBodyWithLimit(req, 16 * 1024)
+        const body = raw ? JSON.parse(raw) : {}
+        const metaPatch = {}
+        if (typeof body.gateway_ready === 'boolean') metaPatch.gatewayReady = body.gateway_ready
+        if (typeof body.label === 'string') metaPatch.label = body.label.trim()
+        const updated = accountManager.updateAccountMeta(targetId, metaPatch)
+        if (!updated) return sendJson(res, 404, { error: 'Account not found' })
+        const state = accountManager.getPublicState()
+        jobRunner._emit('accounts_updated', state)
+        return sendJson(res, 200, { ok: true, state })
       } catch (err) {
         return sendJson(res, 400, { error: err.message })
       }

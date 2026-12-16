@@ -27,7 +27,7 @@ function buildToolDefinitions(settingsStore, presetsFile) {
   return [
     {
       name: 'dot_delegate_async',
-      description: `Submit a coding or analysis task to ChatGPT Dot (1–6 GPT-6.3 Astra subagents). Pass wait_seconds=120 to get the completed answer & diffs in a single call; if still running, keep polling dot_job(job_id, wait_seconds=90) before answering. IMPORTANT: If you asked the user a clarifying question (including request_user_input_async), WAIT for the user's reply before calling dot_delegate_async — or if the user's reply changes your earlier assumption, call dot_delegate_async(count=1) again with the clarified requirement.${panelHint}`,
+      description: `Submit a coding or analysis task to ChatGPT Dot (1–6 GPT-6.3 Astra subagents). Pass wait_seconds=40 to safely return results or job_id well before MCP client 60s RPC timeouts; if status is "running", keep polling dot_job(job_id, wait_seconds=50) before answering. IMPORTANT: If you asked the user a clarifying question (including request_user_input_async), WAIT for the user's reply before calling dot_delegate_async — or if the user's reply changes your earlier assumption, call dot_delegate_async(count=1) again with the clarified requirement.${panelHint}`,
       inputSchema: {
         type: 'object',
         required: ['prompt'],
@@ -48,7 +48,13 @@ function buildToolDefinitions(settingsStore, presetsFile) {
             type: 'array',
             maxItems: 18,
             items: { type: 'string' },
-            description: 'Relative or absolute paths inside workspace_root that Dot is authorized to modify (kept as individual snapshots for dot_apply).',
+            description: 'Relative or absolute file paths (or trailing-slash directory prefixes) inside workspace_root that Dot is authorized to modify or create.',
+          },
+          editable_dirs: {
+            type: 'array',
+            maxItems: 8,
+            items: { type: 'string' },
+            description: 'Directories inside workspace_root where Dot is freely authorized to invent and create brand-new files (and modify existing text files) for dot_apply.',
           },
           editable_from_git: {
             type: 'boolean',
@@ -82,6 +88,12 @@ function buildToolDefinitions(settingsStore, presetsFile) {
             maxItems: 4,
             items: { type: 'string' },
             description: 'Local video/audio files inside workspace_root to probe via ffmpeg/ffprobe into objective media_metrics.txt telemetry.',
+          },
+          image_paths: {
+            type: 'array',
+            maxItems: 8,
+            items: { type: 'string' },
+            description: 'Local image files (.png, .jpg, .jpeg, .webp, .gif) inside workspace_root uploaded directly to the Dot room so GPT-6.3 Astra visually inspects screenshots, keyframes, or UI designs.',
           },
           command_outputs: {
             type: 'array',
@@ -166,9 +178,9 @@ function buildToolDefinitions(settingsStore, presetsFile) {
           wait_seconds: {
             type: 'integer',
             minimum: 0,
-            maximum: 180,
+            maximum: 45,
             default: 0,
-            description: 'Optional inline wait (0–180s). Pass 90–120 so 1–2 min Dot subagent tasks return full results in a single tool call; if still running, poll dot_job until status is "done" before answering.',
+            description: 'Optional inline wait (0–45s, capped safely under 60s MCP client RPC timeouts so job_id is never lost). Recommended: 40; if still running, poll dot_job(job_id, wait_seconds=50) until status is "done".',
           },
           include_full_content: {
             type: 'boolean',
@@ -207,9 +219,9 @@ function buildToolDefinitions(settingsStore, presetsFile) {
           wait_seconds: {
             type: 'integer',
             minimum: 0,
-            maximum: 180,
+            maximum: 55,
             default: 0,
-            description: 'Optional long-poll wait (0–180s). Recommended: 90. Keep calling dot_job until status !== "running" — never answer the user while Dot is still running.',
+            description: 'Optional long-poll wait (0–55s, safely under 60s MCP client RPC timeouts). Recommended: 50. Keep calling dot_job until status !== "running" — never answer the user while Dot is still running.',
           },
           include_full_content: {
             type: 'boolean',
@@ -319,6 +331,14 @@ function buildToolDefinitions(settingsStore, presetsFile) {
           default_strategy: { type: 'string', enum: VALID_STRATEGIES },
           synthesis_effort: { type: 'string', enum: VALID_SYNTHESIS_EFFORTS },
           anti_downgrade_retry: { type: 'boolean' },
+          auto_failover_account: {
+            type: 'boolean',
+            description: 'Automatically switch to a healthy standby account in the pool when the active account hits its 5h quota limit (100% / HTTP 429).',
+          },
+          auto_shard_rooms: {
+            type: 'boolean',
+            description: 'When in auto account mode and the primary room is busy, automatically dispatch concurrent brand-new sessions to an idle gateway-ready standby account room.',
+          },
           allowed_roots: {
             type: 'array',
             items: { type: 'string' },
@@ -451,7 +471,7 @@ function createMcpHandler({
       if (name === 'dot_delegate_async') {
         try {
           let job = await jobRunner.submit(args, { source: 'mcp' })
-          const waitSec = Number(args.wait_seconds) || 0
+          const waitSec = Math.min(45, Math.max(0, Number(args.wait_seconds) || 0))
           if (waitSec > 0) {
             job = await jobRunner.waitForJob(job.id, waitSec)
           }
@@ -483,7 +503,7 @@ function createMcpHandler({
               packing_report: formatted.packing_report,
               ...(waitSec > 0 ? { progress: formatted.progress, agents: formatted.agents } : {}),
               must_wait: true,
-              hint: 'Dot subagents are STILL RUNNING. DO NOT answer the user yet — call dot_job(job_id, wait_seconds=90) repeatedly until status is "done".',
+              hint: 'Dot subagents are STILL RUNNING. DO NOT answer the user yet — call dot_job(job_id, wait_seconds=50) repeatedly until status is "done".',
             }),
           }
         } catch (err) {
@@ -522,14 +542,15 @@ function createMcpHandler({
       }
 
       if (name === 'dot_job') {
-        const job = await jobRunner.waitForJob(args.job_id, args.wait_seconds)
+        const clampedJobWait = Math.min(55, Math.max(0, Number(args.wait_seconds) || 0))
+        const job = await jobRunner.waitForJob(args.job_id, clampedJobWait)
         if (!job) {
           return { jsonrpc: '2.0', id, result: textResult({ status: 'unknown', job_id: args.job_id }) }
         }
         const formatted = jobRunner.formatJob(job, { includeFullContent: args.include_full_content })
         if (formatted && formatted.status === 'running') {
           formatted.must_wait = true
-          formatted.hint = 'Dot subagents are STILL RUNNING. DO NOT answer the user yet — call dot_job(job_id, wait_seconds=90) again until status is "done".'
+          formatted.hint = 'Dot subagents are STILL RUNNING. DO NOT answer the user yet — call dot_job(job_id, wait_seconds=50) again until status is "done".'
         }
         return { jsonrpc: '2.0', id, result: textResult(formatted) }
       }

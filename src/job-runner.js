@@ -60,6 +60,7 @@ class JobRunner extends EventEmitter {
     this.settingsStore = settingsStore
     this.presetsFile = presetsFile
     this.skillSearchDirs = skillSearchDirs
+    this.dataDir = dataDir
     this.tokenStats = tokenStats
     this.nativeRouting = nativeRouting
     this.mediaCacheFile = dataDir ? path.join(dataDir, 'media-cache.json') : null
@@ -140,9 +141,11 @@ class JobRunner extends EventEmitter {
     }
 
     const editablePaths = Array.isArray(rawArgs.editable_paths) ? rawArgs.editable_paths : []
+    const editableDirs = Array.isArray(rawArgs.editable_dirs) ? rawArgs.editable_dirs : []
     const readonlyPaths = Array.isArray(rawArgs.readonly_paths) ? rawArgs.readonly_paths : []
     const readonlyGlobs = Array.isArray(rawArgs.readonly_globs) ? rawArgs.readonly_globs : []
     const mediaPaths = Array.isArray(rawArgs.media_paths) ? rawArgs.media_paths : []
+    const imagePaths = Array.isArray(rawArgs.image_paths) ? rawArgs.image_paths : []
     const commandOutputs = Array.isArray(rawArgs.command_outputs) ? rawArgs.command_outputs : []
     const requestedSkills = Array.isArray(rawArgs.skills) ? rawArgs.skills : []
 
@@ -152,6 +155,7 @@ class JobRunner extends EventEmitter {
       skills: requestedSkills,
       skillSearchDirs: this.skillSearchDirs,
       editablePaths,
+      editableDirs,
       editableFromGit: Boolean(rawArgs.editable_from_git),
       readonlyPaths,
       readonlyGlobs,
@@ -159,12 +163,13 @@ class JobRunner extends EventEmitter {
       includeGitDiff: Boolean(rawArgs.include_git_diff),
       includeRepoMap: Boolean(rawArgs.include_repo_map),
       mediaPaths,
+      imagePaths,
       commandOutputs,
       mediaCacheFile: this.mediaCacheFile,
     })
 
     const files = packed.files
-    const hasEditableFiles = packed.editableSlotNames.length > 0
+    const hasEditableFiles = packed.editableSlotNames.length > 0 || (packed.editableDirPrefixes?.length || 0) > 0
     if (files.length > 20) {
       throw new Error('files cannot exceed 20 items')
     }
@@ -193,7 +198,8 @@ class JobRunner extends EventEmitter {
         ? 'readonly'
         : settings.default_mode
     } else if (settings.default_mode === 'auto') {
-      mode = hasEditableFiles ? inferTaskMode(prompt, files, rawArgs.mode) : 'readonly'
+      const scopeHintFiles = files.length > 0 ? files : [{ name: '__editable_dir__', content: '' }]
+      mode = hasEditableFiles ? inferTaskMode(prompt, scopeHintFiles, rawArgs.mode) : 'readonly'
     } else {
       const candidate = rawArgs.mode !== undefined ? rawArgs.mode : settings.default_mode
       mode = candidate === 'workspace_write' && !hasEditableFiles ? 'readonly' : candidate
@@ -435,6 +441,8 @@ class JobRunner extends EventEmitter {
       sentFileHashes: packed.sentFileHashes,
       parentSentHashes,
       editableSlotNames: packed.editableSlotNames,
+      editableDirPrefixes: packed.editableDirPrefixes || [],
+      imageItems: packed.imageItems || [],
       readonlySlotNames: packed.readonlySlotNames,
       sourcePaths: packed.sourcePaths,
       skillNotice: packed.skillNotice || '',
@@ -722,7 +730,13 @@ class JobRunner extends EventEmitter {
       effort: norm.appliedEffort,
       mode: norm.mode,
       files: delta.files,
+      fullFiles: norm.files,
+      images: norm.imageItems,
       editableNames: norm.editableSlotNames,
+      editableDirPrefixes: norm.editableDirPrefixes,
+      artifactsDir: this.dataDir ? path.join(this.dataDir, 'artifacts', jobId) : null,
+      autoFailoverAccount: norm.settings.auto_failover_account !== false,
+      autoShardRooms: norm.settings.auto_shard_rooms !== false,
       newSession: isCalpicoNative ? Boolean(norm.calpicoNewSession) : Boolean(norm.forceNewSession),
     }
     if (norm.followup) bridgePayload.followup = norm.followup
@@ -870,8 +884,47 @@ class JobRunner extends EventEmitter {
           })
         : [...agentMap.values()]
 
+      const dynamicEditableSlots = [...norm.editableSlotNames]
+      let nextLocalFileMap = norm.localFileMap ? { ...norm.localFileMap } : null
+      if (
+        norm.mode === 'workspace_write' &&
+        norm.workspaceRoot &&
+        Array.isArray(norm.editableDirPrefixes) &&
+        norm.editableDirPrefixes.length > 0 &&
+        Array.isArray(rawResult.changes)
+      ) {
+        const realRoot = resolveWorkspaceRoot(norm.workspaceRoot)
+        nextLocalFileMap = nextLocalFileMap || {}
+        for (const ch of rawResult.changes) {
+          if (!ch || typeof ch.name !== 'string' || !ch.name.trim()) continue
+          if (nextLocalFileMap[ch.name]) continue
+          const cleanRel = ch.name.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+          if (!cleanRel || cleanRel.startsWith('/') || cleanRel.split('/').includes('..')) continue
+          const matchesAuthorizedDir = norm.editableDirPrefixes.some(dir => {
+            const d = String(dir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+            return d === '' ? true : cleanRel.startsWith(`${d}/`)
+          })
+          if (!matchesAuthorizedDir) continue
+          try {
+            const checked = resolveInsideWorkspace(realRoot, cleanRel, { allowMissing: true })
+            // Dynamic directory authorization only permits creating NEW files (existing files must have been snapshotted!)
+            if (fs.existsSync(checked.absPath)) continue
+            nextLocalFileMap[ch.name] = {
+              absPath: checked.absPath,
+              relPath: checked.relPath,
+              sha256: sha256(''),
+              editable: true,
+              dynamicNew: true,
+            }
+            if (!dynamicEditableSlots.includes(ch.name)) {
+              dynamicEditableSlots.push(ch.name)
+            }
+          } catch {}
+        }
+      }
+
       const filteredChanges = norm.mode === 'workspace_write'
-        ? filterEditableChanges(rawResult.changes || [], norm.editableSlotNames, norm.readonlySlotNames)
+        ? filterEditableChanges(rawResult.changes || [], dynamicEditableSlots, norm.readonlySlotNames)
         : { kept: [], ignoredReadonly: [] }
       const diffs = norm.mode === 'workspace_write'
         ? buildDiffsForChanges(norm.files, filteredChanges.kept)
@@ -890,6 +943,8 @@ class JobRunner extends EventEmitter {
         subagent_replies: parsedReplies.subagent_replies,
         ...(rawResult.dot_header ? { dot_header: rawResult.dot_header } : {}),
         ...(rawResult.session_mode ? { session_mode: rawResult.session_mode } : {}),
+        ...(Array.isArray(rawResult.artifacts) && rawResult.artifacts.length > 0 ? { artifacts: rawResult.artifacts } : {}),
+        ...(Array.isArray(rawResult.patch_warnings) && rawResult.patch_warnings.length > 0 ? { patch_warnings: rawResult.patch_warnings } : {}),
         changes: filteredChanges.kept,
         ignored_readonly_changes: filteredChanges.ignoredReadonly.length ? filteredChanges.ignoredReadonly : undefined,
         diffs,
@@ -912,6 +967,7 @@ class JobRunner extends EventEmitter {
 
       const updated = this.jobStore.update(jobId, {
         status: 'done',
+        ...(nextLocalFileMap ? { localFileMap: nextLocalFileMap } : {}),
         ...(finalPackingReport ? { packingReport: finalPackingReport } : {}),
         ...(usedFullFallbackFiles ? { sentFileHashes: norm.sentFileHashes } : {}),
         agents: finalAgents,

@@ -47,6 +47,7 @@ export interface PublicAccount {
   is_pinned: boolean
   masked_token: string
   room_id: string | null
+  gateway_ready?: boolean
   expires_at: string | null
   expired: boolean
   days_left: number | null
@@ -142,21 +143,29 @@ export function AccountsView({
   accountsState,
   computerUse,
   allowedRoots,
+  autoFailoverAccount,
+  autoShardRooms,
   onSyncLocal,
   onSelectAccount,
   onRefreshQuota,
   onImportAccount,
   onRemoveAccount,
+  onToggleGatewayReady,
+  onPatchSettings,
   onUpdateAllowedRoots,
 }: {
   accountsState: AccountsState | null
   computerUse: ComputerUseState | null
   allowedRoots: string[] | null
+  autoFailoverAccount: boolean
+  autoShardRooms: boolean
   onSyncLocal: () => Promise<void>
   onSelectAccount: (mode: 'auto' | 'pinned', accountId?: string) => Promise<void>
   onRefreshQuota: (opts: { accountId?: string; all?: boolean }) => Promise<void>
   onImportAccount: (opts: { input: string; label: string; pin: boolean }) => Promise<void>
   onRemoveAccount: (accountId: string) => Promise<void>
+  onToggleGatewayReady: (accountId: string, ready: boolean) => Promise<void>
+  onPatchSettings: (patch: Record<string, any>) => Promise<void>
   onUpdateAllowedRoots: (roots: string[] | null) => Promise<void>
 }) {
   const [busyId, setBusyId] = useState<string | null>(null)
@@ -247,15 +256,33 @@ export function AccountsView({
               }}
             />
           </div>
-          <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-2.5 text-[12px]">
-            <Badge variant={isAuto ? 'emerald' : 'secondary'}>
-              {isAuto ? '模式：自动跟随本机' : '模式：已手动固定账号'}
-            </Badge>
-            {accountsState?.active_account && (
-              <span className="font-mono text-[var(--muted-foreground)] truncate">
-                当前：{accountsState.active_account.email}
-              </span>
-            )}
+          <div className="space-y-2 border-t border-[var(--border)] pt-2.5 text-[12px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant={isAuto ? 'emerald' : 'secondary'}>
+                {isAuto ? '模式：自动跟随本机' : '模式：已手动固定账号'}
+              </Badge>
+              {accountsState?.active_account && (
+                <span className="font-mono text-[var(--muted-foreground)] truncate">
+                  当前：{accountsState.active_account.email}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-4 pt-1">
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <Switch
+                  checked={autoFailoverAccount}
+                  onCheckedChange={c => onPatchSettings({ auto_failover_account: c })}
+                />
+                <span className="text-[var(--muted-foreground)]">5h 满额自动切备用号</span>
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <Switch
+                  checked={autoShardRooms}
+                  onCheckedChange={c => onPatchSettings({ auto_shard_rooms: c })}
+                />
+                <span className="text-[var(--muted-foreground)]">多窗口忙时分流已配网关空闲号</span>
+              </label>
+            </div>
           </div>
         </Card>
 
@@ -350,6 +377,18 @@ export function AccountsView({
                           {acc.is_local_codex && <Badge variant="outline">本机实时号</Badge>}
                           {acc.is_pinned && <Badge variant="outline">手动固定</Badge>}
                           {acc.expired && <Badge variant="destructive">Token 已过期</Badge>}
+                          <button
+                            type="button"
+                            onClick={() => onToggleGatewayReady(acc.id, !acc.gateway_ready)}
+                            className={cn(
+                              'rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer',
+                              acc.gateway_ready
+                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                                : 'border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+                            )}
+                          >
+                            {acc.gateway_ready ? '✓ 已配网关' : '标记已配网关'}
+                          </button>
                         </div>
                       </div>
 

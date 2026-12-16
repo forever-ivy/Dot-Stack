@@ -321,6 +321,7 @@ class AccountManager extends EventEmitter {
       source: fromLocalCodex ? 'codex-cli' : (cred.source || existing?.source || 'manual'),
       label: label || existing?.label || cred.email || cred.accountId || '账号',
       roomId: existing?.roomId || null,
+      gatewayReady: Boolean(existing?.gatewayReady),
       quota: existing?.quota || null,
       addedAt: existing?.addedAt || now,
       updatedAt: tokenChanged ? now : (existing?.updatedAt || now),
@@ -456,7 +457,7 @@ class AccountManager extends EventEmitter {
     const acc = this.state.accounts[accountId]
     if (!acc) return null
     let dirty = false
-    for (const key of ['roomId', 'userId', 'email', 'name', 'plan', 'label']) {
+    for (const key of ['roomId', 'userId', 'email', 'name', 'plan', 'label', 'gatewayReady']) {
       if (patch[key] !== undefined && patch[key] !== acc[key]) {
         acc[key] = patch[key]
         dirty = true
@@ -472,6 +473,94 @@ class AccountManager extends EventEmitter {
       this.emit('updated', this.getPublicState())
     }
     return { ...acc }
+  }
+
+  isAccountQuotaExhausted(acc) {
+    if (!acc || !acc.quota) return false
+    const resetUnix = Number(acc.quota.primary?.reset_at_unix || 0)
+    if (resetUnix > 0 && resetUnix * 1000 <= Date.now()) {
+      // Window already reset!
+      return false
+    }
+    if (acc.quota.limit_reached === true || acc.quota.allowed === false) return true
+    const pct = Number(acc.quota.primary?.used_percent ?? 0)
+    return pct >= 100
+  }
+
+  findAccountByRoomId(roomId) {
+    if (!roomId) return null
+    this.syncLocalAuth({ silent: true })
+    const hit = Object.values(this.state.accounts).find(a => a && a.roomId === roomId)
+    return hit ? { ...hit } : null
+  }
+
+  pickDispatchAccount({
+    preferredRoomId = null,
+    isBusyFn = null,
+    newSession = false,
+    allowFailover = true,
+    allowShard = true,
+    excludeAccountIds = new Set(),
+  } = {}) {
+    this.syncLocalAuth()
+    const now = Date.now()
+    const isUsable = acc => {
+      if (!acc || excludeAccountIds.has(acc.id)) return false
+      if (acc.expires && Number(acc.expires) > 0 && Number(acc.expires) <= now) return false
+      return true
+    }
+
+    // 1) Sticky thread continuation: if continuing an existing room thread, prefer the account owning that room!
+    if (!newSession && preferredRoomId) {
+      const owner = Object.values(this.state.accounts).find(a => a && a.roomId === preferredRoomId)
+      if (isUsable(owner) && (!allowFailover || !this.isAccountQuotaExhausted(owner))) {
+        return { account: { ...owner }, reason: 'sticky_room' }
+      }
+    }
+
+    const active = this.state.activeAccountId ? this.state.accounts[this.state.activeAccountId] : null
+    const allCandidates = Object.values(this.state.accounts).filter(isUsable)
+
+    // 2) If active account is exhausted and failover is enabled, switch to a non-exhausted standby account (preferring gatewayReady)
+    if (active && isUsable(active) && allowFailover && this.isAccountQuotaExhausted(active)) {
+      const standbys = allCandidates
+        .filter(a => a.id !== active.id && !this.isAccountQuotaExhausted(a))
+        .sort((a, b) => Number(Boolean(b.gatewayReady)) - Number(Boolean(a.gatewayReady)))
+      if (standbys.length > 0) {
+        return { account: { ...standbys[0] }, reason: 'quota_failover', fromEmail: active.email }
+      }
+    }
+
+    // 3) Multi-window concurrent room sharding: when active account's room is currently busy AND this is a brand-new session
+    //    AND selectionMode is 'auto', overflow to an idle `gatewayReady` standby account for true zero-queue parallel execution!
+    if (
+      active &&
+      isUsable(active) &&
+      allowShard &&
+      newSession &&
+      this.state.selectionMode === 'auto' &&
+      typeof isBusyFn === 'function' &&
+      isBusyFn(active.id)
+    ) {
+      const idleReady = allCandidates.find(
+        a =>
+          a.id !== active.id &&
+          Boolean(a.gatewayReady) &&
+          !this.isAccountQuotaExhausted(a) &&
+          !isBusyFn(a.id)
+      )
+      if (idleReady) {
+        return { account: { ...idleReady }, reason: 'concurrent_shard', fromEmail: active.email }
+      }
+    }
+
+    if (active && isUsable(active)) {
+      return { account: { ...active }, reason: 'active' }
+    }
+    if (allCandidates.length > 0) {
+      return { account: { ...allCandidates[0] }, reason: 'fallback_first' }
+    }
+    return { account: null, reason: 'none' }
   }
 
   async refreshQuota(accountId = null, { signal } = {}) {
@@ -540,6 +629,7 @@ class AccountManager extends EventEmitter {
       is_pinned: this.state.selectionMode === 'pinned' && acc.id === this.state.pinnedAccountId,
       masked_token: maskToken(acc.accessToken),
       room_id: acc.roomId || null,
+      gateway_ready: Boolean(acc.gatewayReady),
       expires_at: expiresMs > 0 ? new Date(expiresMs).toISOString() : null,
       expired,
       days_left: daysLeft,

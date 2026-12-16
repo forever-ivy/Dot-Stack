@@ -223,6 +223,8 @@ function loadConfig(overrides = {}) {
       default_preset: String(overrides.defaultPreset || env.DOT_DEFAULT_PRESET || 'auto').trim() || 'auto',
       synthesis_effort: normalizeSynthesisEffort(overrides.synthesisEffort || env.DOT_SYNTHESIS_EFFORT, 'none'),
       anti_downgrade_retry: overrides.antiDowngradeRetry ?? parseBoolOpt(env.DOT_ANTI_DOWNGRADE_RETRY, false),
+      auto_failover_account: overrides.autoFailoverAccount ?? parseBoolOpt(env.DOT_AUTO_FAILOVER_ACCOUNT, true),
+      auto_shard_rooms: overrides.autoShardRooms ?? parseBoolOpt(env.DOT_AUTO_SHARD_ROOMS, true),
       allowed_roots: null,
     },
   }
