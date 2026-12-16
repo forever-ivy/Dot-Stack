@@ -757,8 +757,6 @@ class CalpicoClient {
 
     const hardLimitMs = Math.max(10000, Number(jobTimeoutMs) || 900000)
     const idleLimitMs = Math.max(8000, Number(idleTimeoutMs) || 600000)
-    // Waiting merely for Phase 1 spawn ack must never block the room queue for 25 minutes
-    const preAckLimitMs = Math.min(idleLimitMs, 210000)
 
     try {
       while (true) {
@@ -766,11 +764,6 @@ class CalpicoClient {
         if (now - startedAt > hardLimitMs) {
           const err = new Error(`Job exceeded hard timeout of ${Math.round(hardLimitMs / 1000)}s`)
           err.code = 'HARD_TIMEOUT'
-          throw err
-        }
-        if (!sawPhase1Ack && (now - startedAt > preAckLimitMs)) {
-          const err = new Error(`Dot room did not confirm subagent spawn within ${Math.round(preAckLimitMs / 1000)}s`)
-          err.code = 'IDLE_TIMEOUT'
           throw err
         }
         if (now - lastActivityAt > idleLimitMs) {
