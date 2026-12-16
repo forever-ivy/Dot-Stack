@@ -91,6 +91,8 @@ interface JobDetail {
     effective_models?: string[]
   } | null
   effort?: string
+  requested_effort?: string
+  effort_clamped?: boolean
   count?: number
   mode?: string
   preset?: string | null
@@ -1560,7 +1562,12 @@ export function App() {
                       </>
                     )}
                     <span>·</span>
-                    <span className="font-mono">{selectedJob.effort || '-'}</span>
+                    <span className="font-mono">
+                      {selectedJob.effort || '-'}
+                      {selectedJob.effort_clamped && selectedJob.requested_effort
+                        ? ` (原请求 ${selectedJob.requested_effort} 被上限锁夹取)`
+                        : ''}
+                    </span>
                     <span>·</span>
                     <span>
                       {selectedJob.count === 0 ? '普通直聊' : `${selectedJob.count ?? '-'} 主力`}

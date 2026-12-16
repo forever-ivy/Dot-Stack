@@ -41,6 +41,18 @@ class SettingsStore {
         throw new Error(`Invalid max_effort: ${patch.max_effort}. Must be null or one of: ${VALID_EFFORTS.join(', ')}`)
       }
     }
+    // Keep default_effort and max_effort mutually consistent so top-bar selection is never silently overridden by an older hidden cap
+    if (next.default_effort && next.default_effort !== 'auto' && next.max_effort) {
+      const defIdx = VALID_EFFORTS.indexOf(next.default_effort)
+      const capIdx = VALID_EFFORTS.indexOf(next.max_effort)
+      if (defIdx > capIdx) {
+        if (patch.default_effort !== undefined && patch.max_effort === undefined) {
+          next.max_effort = next.default_effort
+        } else if (patch.max_effort !== undefined && patch.default_effort === undefined) {
+          next.default_effort = next.max_effort
+        }
+      }
+    }
     if (patch.default_count !== undefined) {
       if (patch.default_count === 'auto' || patch.default_count === null || patch.default_count === '') {
         next.default_count = 'auto'
