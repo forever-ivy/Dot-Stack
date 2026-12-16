@@ -336,6 +336,169 @@ function extractChangesFromReply(replyText, allowedNames = []) {
   return { changes, cleanedSummary }
 }
 
+function findSubsequenceIndex(lines, needle, startHint = 0) {
+  if (needle.length === 0) return Math.max(0, Math.min(lines.length, startHint))
+  const clampHint = Math.max(0, Math.min(lines.length - needle.length, startHint))
+  const matchesAt = (pos, trimWs) => {
+    if (pos < 0 || pos + needle.length > lines.length) return false
+    for (let i = 0; i < needle.length; i++) {
+      const a = trimWs ? lines[pos + i].trimEnd() : lines[pos + i]
+      const b = trimWs ? needle[i].trimEnd() : needle[i]
+      if (a !== b) return false
+    }
+    return true
+  }
+  for (const trimWs of [false, true]) {
+    if (matchesAt(clampHint, trimWs)) return clampHint
+    for (let delta = 1; delta <= lines.length; delta++) {
+      if (matchesAt(clampHint - delta, trimWs)) return clampHint - delta
+      if (matchesAt(clampHint + delta, trimWs)) return clampHint + delta
+    }
+  }
+  return -1
+}
+
+/**
+ * Apply either a Unified Diff (`--- a/foo` / `+++ b/foo`) or Codex `*** Begin Patch`
+ * (`*** Update File:` / `*** Add File:`) onto in-memory input snapshots to produce `{ name, content }` changes.
+ */
+function applyPatchToSnapshots(patchText, inputFiles = [], allowedNames = []) {
+  const raw = String(patchText || '').replace(/\r\n/g, '\n')
+  if (!raw.trim()) return []
+  const allowedSet = new Set(Array.isArray(allowedNames) ? allowedNames : [])
+  const snapMap = new Map()
+  for (const f of Array.isArray(inputFiles) ? inputFiles : []) {
+    if (f && typeof f.name === 'string') snapMap.set(f.name, String(f.content || '').replace(/\r\n/g, '\n'))
+  }
+  const outMap = new Map()
+
+  // Branch A: Codex `*** Begin Patch` / `*** Update File:` / `*** Add File:`
+  if (/^\*\*\* (?:Begin Patch|Update File:|Add File:)/m.test(raw)) {
+    const lines = raw.split('\n')
+    let i = 0
+    while (i < lines.length) {
+      const hdr = lines[i].match(/^\*\*\* (Add|Update) File:\s*(.+)$/)
+      if (!hdr) {
+        i++
+        continue
+      }
+      const op = hdr[1]
+      const targetSlot = resolveAllowedSlotName(hdr[2].trim(), allowedSet)
+      i++
+      const bodyLines = []
+      while (i < lines.length && !/^\*\*\* (?:Add|Update|Delete) File:|^\*\*\* End Patch/.test(lines[i])) {
+        bodyLines.push(lines[i])
+        i++
+      }
+      if (allowedSet.size > 0 && !allowedSet.has(targetSlot)) continue
+
+      if (op === 'Add') {
+        const added = bodyLines
+          .filter(l => l.startsWith('+'))
+          .map(l => l.slice(1))
+        outMap.set(targetSlot, added.join('\n') + '\n')
+      } else {
+        const baseText = outMap.has(targetSlot) ? outMap.get(targetSlot) : (snapMap.get(targetSlot) || '')
+        const workLines = baseText ? baseText.replace(/\n$/, '').split('\n') : []
+        let cursor = 0
+        let chunk = []
+        const flushChunk = () => {
+          if (chunk.length === 0) return
+          const oldSeq = []
+          const newSeq = []
+          for (const cl of chunk) {
+            if (cl.startsWith('-')) oldSeq.push(cl.slice(1))
+            else if (cl.startsWith('+')) newSeq.push(cl.slice(1))
+            else if (cl.startsWith(' ')) {
+              oldSeq.push(cl.slice(1))
+              newSeq.push(cl.slice(1))
+            }
+          }
+          const idx = findSubsequenceIndex(workLines, oldSeq, cursor)
+          if (idx !== -1) {
+            workLines.splice(idx, oldSeq.length, ...newSeq)
+            cursor = idx + newSeq.length
+          }
+          chunk = []
+        }
+        for (const bl of bodyLines) {
+          if (bl.startsWith('@@')) {
+            flushChunk()
+          } else if (bl.startsWith('+') || bl.startsWith('-') || bl.startsWith(' ')) {
+            chunk.push(bl)
+          }
+        }
+        flushChunk()
+        outMap.set(targetSlot, workLines.join('\n') + '\n')
+      }
+    }
+    return [...outMap.entries()].map(([name, content]) => ({ name, content }))
+  }
+
+  // Branch B: Standard Unified Diff (`--- a/...` + `+++ b/...` + `@@ -l,s +l,s @@`)
+  const fileHeaderRe = /^---\s+([^\t\n]+).*?\n\+\+\+\s+([^\t\n]+).*$/gm
+  const headers = [...raw.matchAll(fileHeaderRe)]
+  for (let hIdx = 0; hIdx < headers.length; hIdx++) {
+    const h = headers[hIdx]
+    const plusRaw = h[2].trim().replace(/^b\//, '')
+    if (plusRaw === '/dev/null') continue
+    const targetSlot = resolveAllowedSlotName(plusRaw, allowedSet)
+    if (allowedSet.size > 0 && !allowedSet.has(targetSlot)) continue
+
+    const sectionStart = h.index + h[0].length
+    const sectionEnd = hIdx + 1 < headers.length ? headers[hIdx + 1].index : raw.length
+    const section = raw.slice(sectionStart, sectionEnd)
+
+    const baseText = outMap.has(targetSlot) ? outMap.get(targetSlot) : (snapMap.get(targetSlot) || '')
+    const workLines = baseText ? baseText.replace(/\n$/, '').split('\n') : []
+
+    const hunkRe = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@[^\n]*$/gm
+    const hunks = [...section.matchAll(hunkRe)]
+    if (hunks.length === 0) continue
+
+    let offset = 0
+    let appliedAll = true
+    for (let k = 0; k < hunks.length; k++) {
+      const hk = hunks[k]
+      const oldStart = Math.max(0, Number(hk[1]) - 1)
+      const hStart = hk.index + hk[0].length + 1
+      const hEnd = k + 1 < hunks.length ? hunks[k + 1].index : section.length
+      const hLines = section.slice(hStart, hEnd).replace(/\n$/, '').split('\n')
+
+      const oldSeq = []
+      const newSeq = []
+      for (const hl of hLines) {
+        if (!hl && oldSeq.length === 0 && newSeq.length === 0) continue
+        if (hl.startsWith('\\ No newline')) continue
+        if (hl.startsWith('-')) oldSeq.push(hl.slice(1))
+        else if (hl.startsWith('+')) newSeq.push(hl.slice(1))
+        else if (hl.startsWith(' ')) {
+          oldSeq.push(hl.slice(1))
+          newSeq.push(hl.slice(1))
+        }
+      }
+
+      if (oldSeq.length === 0 && workLines.length === 0) {
+        workLines.push(...newSeq)
+      } else {
+        const idx = findSubsequenceIndex(workLines, oldSeq, oldStart + offset)
+        if (idx === -1) {
+          appliedAll = false
+          break
+        }
+        workLines.splice(idx, oldSeq.length, ...newSeq)
+        offset = idx + newSeq.length - (oldStart + oldSeq.length)
+      }
+    }
+
+    if (appliedAll) {
+      outMap.set(targetSlot, workLines.join('\n') + '\n')
+    }
+  }
+
+  return [...outMap.entries()].map(([name, content]) => ({ name, content }))
+}
+
 function buildWriteInstruction(editableNames = []) {
   if (!Array.isArray(editableNames) || editableNames.length === 0) return ''
   return [
@@ -488,6 +651,133 @@ class CalpicoClient {
     } finally {
       clearTimeout(timer)
       if (signal) signal.removeEventListener('abort', onParentAbort)
+    }
+  }
+
+  async _downloadReplyAttachments(account, roomId, rawAttachments = [], {
+    inputFiles = [],
+    editableNames = [],
+    editMode = false,
+    signal,
+    onEvent,
+  } = {}) {
+    if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) {
+      return { changes: [], summaryBlocks: [], attachmentMeta: [] }
+    }
+
+    const BINARY_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|ico|mp4|mov|webm|mp3|wav|m4a|ogg|pdf|zip|tar|gz|7z|woff2?|ttf)$/i
+    const BINARY_MIME_RE = /^(image|video|audio)\/|application\/(pdf|zip|x-tar|gzip|octet-stream)/i
+    const allowedSet = new Set(Array.isArray(editableNames) ? editableNames : [])
+
+    const seenKeys = new Set()
+    const changeMap = new Map()
+    const summaryBlocks = []
+    const attachmentMeta = []
+
+    for (const att of rawAttachments) {
+      if (!att || typeof att !== 'object') continue
+      const fileObj = att.file && typeof att.file === 'object' ? att.file : att
+      const fileId = String(att.file_id || fileObj.file_id || fileObj.id || '').trim()
+      const fileName = String(fileObj.name || att.name || fileId || 'attachment.txt').trim()
+      const mime = String(fileObj.mime_type || att.mime_type || '').trim().toLowerCase()
+      let downloadUrl = String(fileObj.download_url || att.download_url || '').trim()
+
+      const dedupKey = fileId || downloadUrl || fileName
+      if (!dedupKey || seenKeys.has(dedupKey)) continue
+      seenKeys.add(dedupKey)
+
+      if (BINARY_EXT_RE.test(fileName) || (mime && BINARY_MIME_RE.test(mime) && !/\.(js|mjs|cjs|ts|tsx|jsx|py|md|txt|json|html|css|patch|diff|sh|yaml|yml)$/i.test(fileName))) {
+        attachmentMeta.push({ name: fileName, mime: mime || 'binary', downloaded: false })
+        continue
+      }
+
+      if (!downloadUrl && fileId) {
+        const metaRes = await this._fetchJson(
+          account,
+          'GET',
+          `/messaging/rooms/${roomId}/files/${encodeURIComponent(fileId)}`,
+          { timeoutMs: 15000, signal }
+        ).catch(() => null)
+        downloadUrl = String(metaRes?.download_url || metaRes?.file?.download_url || '').trim()
+      }
+      if (!downloadUrl) continue
+
+      const fullUrl = downloadUrl.startsWith('http://') || downloadUrl.startsWith('https://')
+        ? downloadUrl
+        : `${this.baseUrl}${downloadUrl.startsWith('/') ? '' : '/'}${downloadUrl}`
+      // Pre-signed external storage URLs (e.g. Azure Blob SAS `*.oaiusercontent.com`) MUST NOT carry Bearer Authorization headers!
+      const isSameOrigin = fullUrl.startsWith(this.baseUrl)
+      const dlCtl = new AbortController()
+      const dlTimer = setTimeout(() => dlCtl.abort(new Error('Attachment download timed out')), 30000)
+      const onParentAbort = () => dlCtl.abort()
+      if (signal) signal.addEventListener('abort', onParentAbort, { once: true })
+
+      let textContent = null
+      try {
+        onEvent?.({ type: 'progress', text: `正在拉取 Dot 回传的房间文件附件 (${fileName})…` })
+        const res = await this.fetchImpl(fullUrl, {
+          method: 'GET',
+          headers: isSameOrigin ? this._headers(account) : { Accept: '*/*', 'User-Agent': 'Dot-Stack/2.0' },
+          signal: dlCtl.signal,
+        })
+        if (!res.ok) continue
+        const ab = await res.arrayBuffer()
+        if (ab.byteLength > 2 * 1024 * 1024) continue
+        const buf = Buffer.from(ab)
+        if (buf.includes(0)) {
+          attachmentMeta.push({ name: fileName, mime: mime || 'binary', bytes: buf.length, downloaded: false })
+          continue
+        }
+        textContent = buf.toString('utf8')
+      } catch {
+        continue
+      } finally {
+        clearTimeout(dlTimer)
+        if (signal) signal.removeEventListener('abort', onParentAbort)
+      }
+
+      if (textContent === null) continue
+      attachmentMeta.push({ name: fileName, mime: mime || 'text/plain', bytes: Buffer.byteLength(textContent), downloaded: true })
+
+      const isPatchFile =
+        /\.(patch|diff)$/i.test(fileName) ||
+        /^(?:---\s+\S+.*?\r?\n\+\+\+\s+\S+|\*\*\* (?:Begin Patch|Update File:|Add File:))/m.test(textContent)
+
+      // 1) `<dot_edit>` tags embedded inside an attached text file
+      if (/<dot_edit\b/i.test(textContent)) {
+        const extracted = extractChangesFromReply(textContent, editableNames)
+        for (const ch of extracted.changes) changeMap.set(ch.name, ch.content)
+        summaryBlocks.push(`> 已从房间附件 \`${fileName}\` 提取 ${extracted.changes.length} 个代码修改快照`)
+        continue
+      }
+
+      // 2) Unified Diff or Codex `*** Begin Patch` attachment
+      if (isPatchFile && editMode) {
+        const patched = applyPatchToSnapshots(textContent, inputFiles, editableNames)
+        if (patched.length > 0) {
+          for (const ch of patched) changeMap.set(ch.name, ch.content)
+          summaryBlocks.push(`> 已解析并合入房间补丁附件 \`${fileName}\`（共 ${patched.length} 个文件）`)
+          continue
+        }
+      }
+
+      // 3) Direct full-file attachment matching an authorized editable file (e.g. `chapters.mjs`)
+      const targetSlot = resolveAllowedSlotName(fileName, allowedSet)
+      if (editMode && (allowedSet.size === 0 || allowedSet.has(targetSlot)) && !isPatchFile) {
+        const normBody = textContent.endsWith('\n') ? textContent : textContent + '\n'
+        changeMap.set(targetSlot, normBody)
+        summaryBlocks.push(`> 已拉取房间代码文件附件 \`${fileName}\` → \`${targetSlot}\``)
+        continue
+      }
+
+      // 4) Read-only report / markdown / fallback patch text attachment
+      summaryBlocks.push(`### [Room Attachment: ${fileName}]\n\n${textContent.trim()}`)
+    }
+
+    return {
+      changes: [...changeMap.entries()].map(([name, content]) => ({ name, content })),
+      summaryBlocks,
+      attachmentMeta,
     }
   }
 
@@ -752,6 +1042,7 @@ class CalpicoClient {
     let observedModeA = !cmd.isModeB && cmd.isSubagentMode
     const trackedAgents = new Map()
     const substantiveParts = []
+    const replyAttachments = []
     let lastMidRunNote = null
     let warnedComputerUse = false
 
@@ -799,11 +1090,13 @@ class CalpicoClient {
 
           lastActivityAt = Date.now()
           const text = String(m.content?.text || '').trim()
-          if (!text && !m.elicitation) continue
+          const msgAttachments = Array.isArray(m.content?.attachments) ? m.content.attachments : []
+          const hasAttachments = msgAttachments.length > 0
+          if (!text && !hasAttachments && !m.elicitation) continue
 
           // Phase 1 Subagent Ack ("会话模式：... 已开启子代理数量：N ...")
-          const ack = parseSubagentAck(text)
-          if (ack) {
+          const ack = text ? parseSubagentAck(text) : null
+          if (ack && !hasAttachments) {
             sawPhase1Ack = true
             observedSessionMode = ack.sessionMode || observedSessionMode
             if (ack.isModeA) {
@@ -832,7 +1125,7 @@ class CalpicoClient {
           }
 
           if (cmd.isSubagentMode && !sawPhase1Ack) {
-            const isDirectBody = isDirectSubstantiveDeliverable(text)
+            const isDirectBody = hasAttachments || isDirectSubstantiveDeliverable(text)
             const isRefusal = isExplicitSubagentRefusal(text)
             if (isDirectBody) {
               sawPhase1Ack = true
@@ -851,8 +1144,8 @@ class CalpicoClient {
             }
           }
 
-          // Post-Ack mid-run narration guard (e.g. "目前只在隔离工作区准备交付文件..." while subagent is still coding in sandbox)
-          if (cmd.isSubagentMode && sawPhase1Ack && substantiveParts.length === 0 && isPostAckMidRunCommentary(text, { editMode })) {
+          // Post-Ack mid-run narration guard (never skip if message carries file attachments!)
+          if (cmd.isSubagentMode && sawPhase1Ack && !hasAttachments && substantiveParts.length === 0 && replyAttachments.length === 0 && isPostAckMidRunCommentary(text, { editMode })) {
             lastMidRunNote = { text, at: Date.now() }
             onEvent?.({
               type: 'progress',
@@ -861,11 +1154,18 @@ class CalpicoClient {
             continue
           }
 
-          substantiveParts.push(text)
+          if (hasAttachments) {
+            replyAttachments.push(...msgAttachments)
+          }
+          if (text) {
+            substantiveParts.push(text)
+          }
           lastSubstantiveAt = Date.now()
         }
 
-        if (substantiveParts.length === 0 && lastMidRunNote && sawPhase1Ack) {
+        const hasSubstantiveOrAttachments = substantiveParts.length > 0 || replyAttachments.length > 0
+
+        if (!hasSubstantiveOrAttachments && lastMidRunNote && sawPhase1Ack) {
           const midFallbackMs = this.settleMs >= 1000
             ? Math.max(this.settleMs * 6, 35000)
             : this.settleMs * 3
@@ -875,7 +1175,7 @@ class CalpicoClient {
           }
         }
 
-        if (substantiveParts.length > 0 && sawPhase1Ack) {
+        if (hasSubstantiveOrAttachments && sawPhase1Ack) {
           const joinedSoFar = substantiveParts.join('\n\n')
           const seenSections = countDistinctSubagentSections(joinedSoFar)
           const quietElapsed = Date.now() - lastSubstantiveAt
@@ -901,8 +1201,19 @@ class CalpicoClient {
       throw waitErr
     }
 
-    const rawJoined = substantiveParts.join('\n\n').trim()
-    if (!rawJoined) {
+    // Download and merge any file/patch attachments Dot posted back into the room
+    const downloadedAtts = replyAttachments.length > 0
+      ? await this._downloadReplyAttachments(account, roomId, replyAttachments, {
+          inputFiles: files,
+          editableNames,
+          editMode,
+          signal,
+          onEvent,
+        })
+      : { changes: [], summaryBlocks: [], attachmentMeta: [] }
+
+    const rawJoined = [...substantiveParts, ...downloadedAtts.summaryBlocks].join('\n\n').trim()
+    if (!rawJoined && downloadedAtts.changes.length === 0) {
       throw new Error('Dot 房间未返回有效内容')
     }
 
@@ -934,9 +1245,15 @@ class CalpicoClient {
       ? stripLeadingPhase2Rule(rawJoined)
       : rawJoined
 
-    const { changes, cleanedSummary } = editMode
+    const inlineExtracted = editMode
       ? extractChangesFromReply(normalizedBody, editableNames)
       : { changes: [], cleanedSummary: normalizedBody }
+
+    const mergedChangeMap = new Map()
+    for (const ch of downloadedAtts.changes) mergedChangeMap.set(ch.name, ch.content)
+    for (const ch of inlineExtracted.changes) mergedChangeMap.set(ch.name, ch.content)
+    const changes = [...mergedChangeMap.entries()].map(([name, content]) => ({ name, content }))
+    const cleanedSummary = inlineExtracted.cleanedSummary || normalizedBody || '已通过房间附件返回代码变更。'
 
     const mainAgent = finalAgents.find(a => !a.companion) || finalAgents[0] || null
     const reportedModel = mainAgent?.model || payload.model || 'gpt-6.3-astra'
@@ -990,5 +1307,6 @@ module.exports = {
   parseSubagentAck,
   isDirectSubstantiveDeliverable,
   extractChangesFromReply,
+  applyPatchToSnapshots,
   buildWriteInstruction,
 }

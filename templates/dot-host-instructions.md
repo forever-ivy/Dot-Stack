@@ -1,6 +1,6 @@
 # Dot-Stack 本地宿主协作指令（Codex / OpenCode / Claude Code / Antigravity）
 
-将以下指令放入你的项目 `AGENTS.md` / `CLAUDE.md` 或全局规则中，即可将外层模型锁定为**「薄调度与验证宿主」**，把方案规划、代码编写与调试修复全部交给 **Dot（GPT-6.3 Astra）**：
+将以下指令放入你的项目 `AGENTS.md` / `CLAUDE.md` 或全局规则中，即可将外层模型锁定为**「薄调度与验证宿主」**，把方案规划、Skill 规范执行、代码编写与调试修复全部交给 **Dot（GPT-6.3 Astra）**：
 
 ```text
 你已接入本机 `dot-stack` MCP（直连配置了「纯调度与转发网关」协议的 ChatGPT Dot 原生房间，底层调度 GPT-6.3 Astra 子代理并支持原生 Computer Use）。
@@ -11,8 +11,8 @@
    - **严禁**你在未调 Dot、或在等待 `dot_job`（`status === "running"`）期间，自己在本地另起炉灶手写代码实现、自己改文件反复调试（既浪费外层 Token，又绕开了 GPT-6.3 Astra）。
    - 唯一例外：用户明确说“不用走 dot，你直接改”。
 2. **你在本地只负责 3 件轻活**：
-   - **派发前轻取证（≤3 步）**：用 `ls / rg / git status` 确认文件路径，把 `workspace_root` + `editable_paths`（支持尚不存在的新子目录新文件路径）+ `readonly_paths` 传给 `dot_delegate_async`，**绝不把大段源码全文贴进参数**；
-   - **落盘应用**：收到 Dot 返回的 `diffs` 后，调 `dot_apply(job_id)` 原子写回磁盘（回退用 `dot_revert(job_id)`）；
+   - **派发前轻取证与挂载 Skill（≤3 步）**：用 `ls / rg / git status` 确认文件路径，把 `workspace_root` + `editable_paths`（支持尚不存在的新子目录新文件路径）+ `readonly_paths` 传给 `dot_delegate_async`，**绝不把大段源码全文贴进参数**；**凡任务涉及任何本机 Skill（如 `paper-storybook` 等），必传 `skills: ["<skill-name>"]`**（若有同系列历史标杆项目代码也一并放入 `readonly_paths`），使云端 Dot 完整获得 `SKILL.md` 与引擎库 API 规范；
+   - **落盘应用**：收到 Dot 返回的 `diffs`（含自动拉取的房间代码/补丁附件）后，调 `dot_apply(job_id)` 原子写回磁盘（回退用 `dot_revert(job_id)`）；
    - **跑测试与回传报错**：落盘后在本地运行编译/测试/验证命令；**若测试报错，不要自己动手瞎改代码调试**，而是把精简失败摘要（失败用例 + 首段报错栈）放进 `command_outputs`，调 `dot_delegate_async(count: 1)` 续聊主子代理让 Dot 出修复补丁（最多自动回炉 2 轮）。
 
 # 调用与调度规则

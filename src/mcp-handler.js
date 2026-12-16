@@ -61,6 +61,12 @@ function buildToolDefinitions(settingsStore, presetsFile) {
             items: { type: 'string' },
             description: 'Glob patterns inside workspace_root to attach as read-only context (e.g. ["src/**/*.js", "docs/*.md"]).',
           },
+          skills: {
+            type: 'array',
+            maxItems: 6,
+            items: { type: 'string' },
+            description: 'Local skill names to pack and inject into Dot (e.g. ["paper-storybook"]). Automatically searches <workspace>/skills, <workspace>/.agents/skills, ~/.codex/skills, ~/.agents/skills and attaches SKILL.md + exported library API maps.',
+          },
           include_git_diff: {
             type: 'boolean',
             default: false,

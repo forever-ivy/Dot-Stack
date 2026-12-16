@@ -8,6 +8,7 @@ const http = require('node:http')
 const path = require('node:path')
 const { VALID_EFFORTS, VALID_MODES } = require('./config')
 const { listPresetSummaries } = require('./presets')
+const { listAvailableSkills } = require('./skill-loader')
 const pkg = require('../package.json')
 
 const MIME_TYPES = {
@@ -269,6 +270,7 @@ function createUiServer({
         valid_efforts: VALID_EFFORTS,
         valid_modes: VALID_MODES,
         presets: listPresetSummaries(config.presetsFile),
+        available_skills: listAvailableSkills(),
         running_count: jobStore.countRunning(),
         settings: settingsStore.get(),
         credentials: creds,

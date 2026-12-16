@@ -141,11 +141,14 @@ class JobRunner extends EventEmitter {
     const editablePaths = Array.isArray(rawArgs.editable_paths) ? rawArgs.editable_paths : []
     const readonlyPaths = Array.isArray(rawArgs.readonly_paths) ? rawArgs.readonly_paths : []
     const readonlyGlobs = Array.isArray(rawArgs.readonly_globs) ? rawArgs.readonly_globs : []
+    const skills = Array.isArray(rawArgs.skills) ? rawArgs.skills : []
     const mediaPaths = Array.isArray(rawArgs.media_paths) ? rawArgs.media_paths : []
     const commandOutputs = Array.isArray(rawArgs.command_outputs) ? rawArgs.command_outputs : []
 
     const packed = await packWorkspaceContext({
       workspaceRoot: rawArgs.workspace_root,
+      prompt,
+      skills,
       editablePaths,
       editableFromGit: Boolean(rawArgs.editable_from_git),
       readonlyPaths,
@@ -432,6 +435,8 @@ class JobRunner extends EventEmitter {
       editableSlotNames: packed.editableSlotNames,
       readonlySlotNames: packed.readonlySlotNames,
       sourcePaths: packed.sourcePaths,
+      loadedSkills: packed.loadedSkills || [],
+      skillPromptNotice: packed.skillPromptNotice || '',
       packingReport: packed.packingReport,
       files,
       followup,
@@ -556,9 +561,9 @@ class JobRunner extends EventEmitter {
         const orchestrated = await executeLocalOrchestration({
           bridgeClient: this.bridgeClient,
           orchestrationMode: norm.strategy === 'pipeline' ? 'pipeline' : 'parallel',
-          overallPrompt: norm.quarantinedRecapAnchor
-            ? `${buildLocalHistoryRecap(norm.quarantinedRecapAnchor, Object.values(this.jobStore.jobs || {}))}${norm.prompt}`.slice(0, 32000)
-            : norm.prompt,
+          overallPrompt: `${norm.skillPromptNotice || ''}${norm.quarantinedRecapAnchor
+            ? `${buildLocalHistoryRecap(norm.quarantinedRecapAnchor, Object.values(this.jobStore.jobs || {}))}${norm.prompt}`
+            : norm.prompt}`.slice(0, 32000),
           subagents: norm.subagents,
           files: norm.files,
           editableSlotNames: norm.editableSlotNames,
@@ -669,9 +674,7 @@ class JobRunner extends EventEmitter {
     const quarantinePrefix = norm.quarantinedRecapAnchor
       ? buildLocalHistoryRecap(norm.quarantinedRecapAnchor, Object.values(this.jobStore.jobs || {}))
       : ''
-    const baseBranchBPrompt = quarantinePrefix
-      ? `${quarantinePrefix}${rolePackedPrompt}`.slice(0, 32000)
-      : rolePackedPrompt
+    const baseBranchBPrompt = `${norm.skillPromptNotice || ''}${quarantinePrefix}${rolePackedPrompt}`.slice(0, 32000)
     const scopeNotice = norm.mode === 'workspace_write'
       ? buildWriteScopeNotice(norm.editableSlotNames, norm.readonlySlotNames)
       : ''

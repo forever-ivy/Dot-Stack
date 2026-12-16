@@ -6,6 +6,7 @@ const crypto = require('node:crypto')
 const { execFileSync } = require('node:child_process')
 const { probeMediaFiles } = require('./media-probe')
 const { isEditableName } = require('./write-scope')
+const { loadSkillsBundle, extractPromptSkillMentions } = require('./skill-loader')
 
 const MAX_BRIDGE_FILES = 20
 const SAFE_TOTAL_BYTES = 500 * 1024 // Leave 12 KB headroom under bridge's 512 KB cap
@@ -343,6 +344,10 @@ function allocateUniqueName(relPath, baseCounts, usedNames) {
 
 async function packWorkspaceContext({
   workspaceRoot,
+  prompt = '',
+  skills = [],
+  skillSearchDirs = null,
+  includeUserGlobalSkills = true,
   editablePaths = [],
   editableFromGit = false,
   readonlyPaths = [],
@@ -356,8 +361,19 @@ async function packWorkspaceContext({
   mediaTimeoutMs = 25000,
   mediaCacheFile = null,
 } = {}) {
+  const realRoot = workspaceRoot ? resolveWorkspaceRoot(workspaceRoot) : null
+  const detectedPromptSkills = prompt
+    ? extractPromptSkillMentions(prompt, {
+        workspaceRoot: realRoot,
+        extraSearchDirs: skillSearchDirs,
+        includeUserGlobal: includeUserGlobalSkills,
+      })
+    : []
+  const hasSkills = (Array.isArray(skills) && skills.length > 0) || detectedPromptSkills.length > 0
+
   const hasLocalArgs = Boolean(
-    workspaceRoot ||
+    realRoot ||
+    hasSkills ||
     editablePaths.length ||
     editableFromGit ||
     readonlyPaths.length ||
@@ -382,11 +398,12 @@ async function packWorkspaceContext({
       editableSlotNames: slotNames,
       readonlySlotNames: [],
       sourcePaths: slotNames,
+      loadedSkills: [],
+      skillPromptNotice: '',
       packingReport: null,
     }
   }
 
-  const realRoot = workspaceRoot ? resolveWorkspaceRoot(workspaceRoot) : null
   if ((editablePaths.length || editableFromGit || readonlyPaths.length || readonlyGlobs.length || includeGitDiff || includeRepoMap || mediaPaths.length) && !realRoot) {
     throw new Error('workspace_root is required when using editable_paths, editable_from_git, readonly_paths, readonly_globs, media_paths, include_git_diff, or include_repo_map')
   }
@@ -477,8 +494,26 @@ async function packWorkspaceContext({
     throw new Error(`Editable files alone (${(tier1Bytes / 1024).toFixed(1)} KB) exceed the ${(maxTotalBytes / 1024).toFixed(0)} KB delegate limit. Narrow editable_paths.`)
   }
 
-  // Tier 2: High-signal generated evidence (git diff, media metrics, command outputs)
+  // Tier 2: High-signal generated evidence (loaded SKILL.md bundles, git diff, media metrics, command outputs)
   const evidenceItems = []
+  let loadedSkills = []
+  let skillPromptNotice = ''
+
+  if (hasSkills) {
+    const skillBundle = loadSkillsBundle({
+      skillSpecs: skills,
+      prompt,
+      workspaceRoot: realRoot,
+      extraSearchDirs: skillSearchDirs,
+      includeUserGlobal: includeUserGlobalSkills,
+    })
+    loadedSkills = skillBundle.loadedSkills
+    skillPromptNotice = skillBundle.promptNotice
+    for (const sf of skillBundle.files) {
+      const name = allocateUniqueName(sf.name, new Map(), usedNames)
+      evidenceItems.push({ name, content: sf.content, priority: 2, editable: false, stable: true })
+    }
+  }
 
   if (includeGitDiff && realRoot) {
     const diffText = getGitDiffSnapshot(realRoot)
@@ -647,6 +682,7 @@ async function packWorkspaceContext({
     total_kb: Math.round((finalBytes / 1024) * 10) / 10,
     included_git_diff: Boolean(includeGitDiff && evidenceItems.some(i => i.name.includes('git_diff'))),
     included_repo_map: Boolean(includeRepoMap && evidenceItems.some(i => i.name.includes('repo_map'))),
+    loaded_skills: loadedSkills,
     media_probed: mediaProbed,
     media_cache_hits: mediaCacheHits,
     truncated,
@@ -660,6 +696,8 @@ async function packWorkspaceContext({
     editableSlotNames,
     readonlySlotNames,
     sourcePaths,
+    loadedSkills,
+    skillPromptNotice,
     packingReport,
   }
 }
