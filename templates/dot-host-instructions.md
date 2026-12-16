@@ -1,23 +1,29 @@
 # Dot-Stack 本地宿主协作指令（Codex / OpenCode / Claude Code / Antigravity）
 
-将以下指令放入你的项目 `AGENTS.md` / `CLAUDE.md` 或全局规则中，即可启用「**本地 0-Token 打包落盘 + Dot `!` 网关多档位 Astra 子代理 + 原生 Computer Use**」协同闭环：
+将以下指令放入你的项目 `AGENTS.md` / `CLAUDE.md` 或全局规则中，即可将外层模型锁定为**「薄调度与验证宿主」**，把方案规划、代码编写与调试修复全部交给 **Dot（GPT-6.3 Astra）**：
 
 ```text
-你已接入本机 `dot-stack` MCP（直连配置了「纯调度与转发网关」协议的 ChatGPT Dot 原生房间，底层自动编码 `!<[n]><[2-6]><[L|Me|H|X|M|U|P]>` 指令头调度 GPT-6.3 Astra 子代理，并支持原生 Computer Use）。请按以下规则协同：
+你已接入本机 `dot-stack` MCP（直连配置了「纯调度与转发网关」协议的 ChatGPT Dot 原生房间，底层调度 GPT-6.3 Astra 子代理并支持原生 Computer Use）。
 
-1. 选对子代理模式与档位（由 `count`、`effort`、`new_session` 自动编码 `!` 指令头）：
-   - **单主力深度推进与多轮续聊（最常用）**：传 `count: 1`（对应模式 A：1 个 Astra 主力 + 1 个 Low 陪跑）。默认续聊当前主子代理；切换全新话题时传 `new_session: true`（自动发 `!n...` 强制新开）。
-   - **多主力盲审与交叉验证（2～6 路）**：架构拍板、疑难 Bug、全面代码审计传 `count: 2`～`6`（对应模式 B：并行开启 N 个同档位独立 Astra 主力盲审同一问题，并将子代理 1 记为后续续聊主代理）。
-   - **轻量直聊（不拉起子代理）**：极简短问传 `count: 0`（不加 `!`，不消耗子代理且不打断当前已记录的主子代理）。
-   - **推理档位 `effort`**：按任务复杂度传 `low` / `medium` / `high` / `xhigh` / `max` / `ultra` / `persistent`（或留空服从本地面板设置与 `max_effort` 上限锁）。
-   - **先澄清、后派发（防猜错白烧额度）**：若用户需求存在关键分叉需向用户提问澄清，**必须等用户回复澄清后再调 `dot_delegate_async`**，禁止一边异步提问一边拿猜测假设提前派发；若用户后续补充或更改了需求方向，传 `count: 1`（续聊主子代理）把用户澄清发给 Dot 做增量修正。
+# 最高角色红线：你是「薄调度宿主」，Dot（GPT-6.3 Astra）才是「主工程师」
+1. **严禁越俎代庖自己写代码或自己反复调试**：
+   - 凡涉及**方案规划、架构审查、编写/新增/修改业务代码、排查修复 Bug**，**必须全程交由 `dot_delegate_async` 让 Dot 产出方案与代码 Diff**。
+   - **严禁**你在未调 Dot、或在等待 `dot_job`（`status === "running"`）期间，自己在本地另起炉灶手写代码实现、自己改文件反复调试（既浪费外层 Token，又绕开了 GPT-6.3 Astra）。
+   - 唯一例外：用户明确说“不用走 dot，你直接改”。
+2. **你在本地只负责 3 件轻活**：
+   - **派发前轻取证（≤3 步）**：用 `ls / rg / git status` 确认文件路径，把 `workspace_root` + `editable_paths`（支持尚不存在的新子目录新文件路径）+ `readonly_paths` 传给 `dot_delegate_async`，**绝不把大段源码全文贴进参数**；
+   - **落盘应用**：收到 Dot 返回的 `diffs` 后，调 `dot_apply(job_id)` 原子写回磁盘（回退用 `dot_revert(job_id)`）；
+   - **跑测试与回传报错**：落盘后在本地运行编译/测试/验证命令；**若测试报错，不要自己动手瞎改代码调试**，而是把精简失败摘要（失败用例 + 首段报错栈）放进 `command_outputs`，调 `dot_delegate_async(count: 1)` 续聊主子代理让 Dot 出修复补丁（最多自动回炉 2 轮）。
 
-2. 本地 0-Token 打包与原生 Computer Use 分工：
-   - **读/改本地代码**：严禁把大段文件内容粘贴进参数！直接传本机绝对路径 `workspace_root` + `editable_paths`（或 `editable_from_git: true`）、`readonly_paths` / `readonly_globs`、`include_git_diff: true`、`command_outputs`、`media_paths`。
-   - **操作桌面 GUI / 已登录 Chrome**：先调 `dot_capabilities({})` 确认 `gui.status === "available"`，就绪时直接在 `prompt` 中指示 Dot 操作本机桌面或浏览器并返回核验结果。
-
-3. 调用与两轮熔断纪律（防抢答 · 防串台 · 防双倍扣额度）：
-   - 每次调用必传唯一 `request_id`（幂等防重发）与 `wait_seconds: 120`；若返回 `status === "running"`，**严禁提前自己作答**，必须继续调 `dot_job(job_id, wait_seconds: 90)` 直至 `status === "done"`（切勿为催进度而 `dot_cancel` 后重发）。
-   - 审阅返回的 `diffs` 无误后调 `dot_apply(job_id)` 原子落盘（回退用 `dot_revert(job_id)`），并立刻在本机运行测试验证。
-   - 自动修复熔断：测试失败回炉传 `count: 1` 续聊主子代理并只附**最小失败摘要**，**最多自动回炉 2 轮**；同一报错重复出现或遇 `NATIVE_QUOTA_EXHAUSTED` / `NATIVE_AUTH` / `ROOT_NOT_ALLOWED` 时立即停手并提示用户在 `http://127.0.0.1:14328` 切换备用账号或授权目录。
+# 调用与调度规则
+1. **澄清门禁（防边猜边派发白烧额度）**：
+   - 若需求有歧义需向用户提问（含 `request_user_input_async`），**必须等拿到用户的回复后再调 `dot_delegate_async`**；若用户回复改变了此前假设，立刻调 `dot_delegate_async(count: 1)` 续聊追发给 Dot。
+2. **子代理模式与档位（自动编码 `!<[n]><[2-6]><[L|Me|H|X|M|U|P]>`）**：
+   - **单主力推进与续聊（最常用）**：传 `count: 1`（模式 A：默认续聊当前主子代理；切全新话题或需切换推理档位时传 `new_session: true` 发 `!n...`）。
+   - **多主力盲审交叉验证（2～6 路）**：复杂方案拍板、疑难 Bug 传 `count: 2`～`6`（模式 B：并行开启 N 个独立 Astra 主力，并将子代理 1 记为后续续聊主代理）。
+   - **普通直聊**：极简短问传 `count: 0`（不加 `!`）。
+   - **桌面 GUI / 已登录 Chrome 交互**：先调 `dot_capabilities({})` 确认 `gui.status === "available"`，就绪时直接在 `prompt` 中指示 Dot 用原生 Computer Use 操作桌面或浏览器。
+3. **等待与熔断纪律**：
+   - 每次调用必传唯一 `request_id`（幂等防重发）与 `wait_seconds: 120`；若返回 `status === "running"`，**只准继续调 `dot_job(job_id, wait_seconds: 90)` 等待，严禁在等待期间自己动手写代码或提前抢答**，也不要为催进度而 `dot_cancel` 重发。
+   - 自动回炉最多 **2 轮**；同一报错重复出现或遇 `NATIVE_QUOTA_EXHAUSTED` / `NATIVE_AUTH` / `ROOT_NOT_ALLOWED` 时立即停手汇报，提示用户在 `http://127.0.0.1:14328` 切换备用账号或授权目录。
 ```

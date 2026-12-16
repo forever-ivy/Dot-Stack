@@ -49,12 +49,18 @@ function resolveInsideWorkspace(realRoot, targetPath, { allowMissing = false } =
   if (fs.existsSync(candidate)) {
     realTarget = fs.realpathSync(candidate)
   } else if (allowMissing) {
-    const parent = path.dirname(candidate)
-    if (!fs.existsSync(parent)) {
-      throw new Error(`Parent directory does not exist for new file: ${targetPath}`)
+    const tail = []
+    let cur = candidate
+    while (!fs.existsSync(cur)) {
+      const parent = path.dirname(cur)
+      if (parent === cur) {
+        throw new Error(`Parent directory does not exist for new file: ${targetPath}`)
+      }
+      tail.unshift(path.basename(cur))
+      cur = parent
     }
-    const realParent = fs.realpathSync(parent)
-    realTarget = path.join(realParent, path.basename(candidate))
+    const realAncestor = fs.realpathSync(cur)
+    realTarget = tail.length > 0 ? path.join(realAncestor, ...tail) : realAncestor
   } else {
     throw new Error(`File does not exist: ${targetPath}`)
   }
