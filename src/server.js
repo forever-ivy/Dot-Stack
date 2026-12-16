@@ -63,6 +63,7 @@ function createDotStack(overrides = {}) {
     settingsStore,
     presetsFile: config.presetsFile,
     dataDir: config.dataDir,
+    skillSearchDirs: config.skillSearchDirs,
     tokenStats,
     nativeRouting: overrides.nativeRouting || {
       enabled: process.env.DOT_CHANNEL_PREFLIGHT !== 'false',

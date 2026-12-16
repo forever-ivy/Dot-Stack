@@ -36,7 +36,13 @@ function buildToolDefinitions(settingsStore, presetsFile) {
           prompt: { type: 'string', minLength: 1, maxLength: 32000 },
           workspace_root: {
             type: 'string',
-            description: 'Local absolute path to the project root. Enables direct file reading (editable_paths / readonly_paths / media_paths / git diff / repo map) and dot_apply.',
+            description: 'Local absolute path to the project root. Enables direct file reading (editable_paths / readonly_paths / media_paths / git diff / repo map), workspace skills discovery, and dot_apply.',
+          },
+          skills: {
+            type: 'array',
+            maxItems: 4,
+            items: { type: 'string' },
+            description: 'Local skill names (e.g. ["paper-storybook"]) to pack from <workspace_root>/skills/, ~/.codex/skills/, or ~/.agents/skills/ (full SKILL.md + library API index + key references) so Dot strictly follows the skill specification.',
           },
           editable_paths: {
             type: 'array',
@@ -60,12 +66,6 @@ function buildToolDefinitions(settingsStore, presetsFile) {
             maxItems: 20,
             items: { type: 'string' },
             description: 'Glob patterns inside workspace_root to attach as read-only context (e.g. ["src/**/*.js", "docs/*.md"]).',
-          },
-          skills: {
-            type: 'array',
-            maxItems: 6,
-            items: { type: 'string' },
-            description: 'Local skill names to pack and inject into Dot (e.g. ["paper-storybook"]). Automatically searches <workspace>/skills, <workspace>/.agents/skills, ~/.codex/skills, ~/.agents/skills and attaches SKILL.md + exported library API maps.',
           },
           include_git_diff: {
             type: 'boolean',

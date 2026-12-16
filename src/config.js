@@ -199,6 +199,9 @@ function loadConfig(overrides = {}) {
     presetsFile: overrides.presetsFile || path.join(dataDir, 'presets.json'),
     cliMapsFile: overrides.cliMapsFile || path.join(dataDir, 'cli-maps.json'),
     accountsFile: overrides.accountsFile || path.join(dataDir, 'accounts.json'),
+    skillSearchDirs: overrides.skillSearchDirs !== undefined
+      ? overrides.skillSearchDirs
+      : (isHermeticTestDir ? [] : null),
     codexAuthFile,
     magpieStateFile,
     maxBodyBytes: overrides.maxBodyBytes ?? parseIntOpt(env.DOT_MAX_BODY_BYTES, 2 * 1024 * 1024, { min: 1024, max: 64 * 1024 * 1024 }),

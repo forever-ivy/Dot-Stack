@@ -53,12 +53,13 @@ function finalizeStrandedAgents(agents, finalStatus, finishedAt) {
 }
 
 class JobRunner extends EventEmitter {
-  constructor({ bridgeClient, jobStore, settingsStore, presetsFile = null, dataDir = null, tokenStats = null, nativeRouting = null }) {
+  constructor({ bridgeClient, jobStore, settingsStore, presetsFile = null, dataDir = null, skillSearchDirs = null, tokenStats = null, nativeRouting = null }) {
     super()
     this.bridgeClient = bridgeClient
     this.jobStore = jobStore
     this.settingsStore = settingsStore
     this.presetsFile = presetsFile
+    this.skillSearchDirs = skillSearchDirs
     this.tokenStats = tokenStats
     this.nativeRouting = nativeRouting
     this.mediaCacheFile = dataDir ? path.join(dataDir, 'media-cache.json') : null
@@ -141,14 +142,15 @@ class JobRunner extends EventEmitter {
     const editablePaths = Array.isArray(rawArgs.editable_paths) ? rawArgs.editable_paths : []
     const readonlyPaths = Array.isArray(rawArgs.readonly_paths) ? rawArgs.readonly_paths : []
     const readonlyGlobs = Array.isArray(rawArgs.readonly_globs) ? rawArgs.readonly_globs : []
-    const skills = Array.isArray(rawArgs.skills) ? rawArgs.skills : []
     const mediaPaths = Array.isArray(rawArgs.media_paths) ? rawArgs.media_paths : []
     const commandOutputs = Array.isArray(rawArgs.command_outputs) ? rawArgs.command_outputs : []
+    const requestedSkills = Array.isArray(rawArgs.skills) ? rawArgs.skills : []
 
     const packed = await packWorkspaceContext({
       workspaceRoot: rawArgs.workspace_root,
       prompt,
-      skills,
+      skills: requestedSkills,
+      skillSearchDirs: this.skillSearchDirs,
       editablePaths,
       editableFromGit: Boolean(rawArgs.editable_from_git),
       readonlyPaths,
@@ -435,8 +437,7 @@ class JobRunner extends EventEmitter {
       editableSlotNames: packed.editableSlotNames,
       readonlySlotNames: packed.readonlySlotNames,
       sourcePaths: packed.sourcePaths,
-      loadedSkills: packed.loadedSkills || [],
-      skillPromptNotice: packed.skillPromptNotice || '',
+      skillNotice: packed.skillNotice || '',
       packingReport: packed.packingReport,
       files,
       followup,
@@ -561,9 +562,15 @@ class JobRunner extends EventEmitter {
         const orchestrated = await executeLocalOrchestration({
           bridgeClient: this.bridgeClient,
           orchestrationMode: norm.strategy === 'pipeline' ? 'pipeline' : 'parallel',
-          overallPrompt: `${norm.skillPromptNotice || ''}${norm.quarantinedRecapAnchor
-            ? `${buildLocalHistoryRecap(norm.quarantinedRecapAnchor, Object.values(this.jobStore.jobs || {}))}${norm.prompt}`
-            : norm.prompt}`.slice(0, 32000),
+          overallPrompt: (() => {
+            const pfx = [
+              norm.skillNotice ? `${norm.skillNotice}\n` : '',
+              norm.quarantinedRecapAnchor
+                ? buildLocalHistoryRecap(norm.quarantinedRecapAnchor, Object.values(this.jobStore.jobs || {}))
+                : '',
+            ].join('')
+            return pfx ? `${pfx}${norm.prompt}`.slice(0, 32000) : norm.prompt
+          })(),
           subagents: norm.subagents,
           files: norm.files,
           editableSlotNames: norm.editableSlotNames,
@@ -674,7 +681,10 @@ class JobRunner extends EventEmitter {
     const quarantinePrefix = norm.quarantinedRecapAnchor
       ? buildLocalHistoryRecap(norm.quarantinedRecapAnchor, Object.values(this.jobStore.jobs || {}))
       : ''
-    const baseBranchBPrompt = `${norm.skillPromptNotice || ''}${quarantinePrefix}${rolePackedPrompt}`.slice(0, 32000)
+    const skillPrefix = norm.skillNotice ? `${norm.skillNotice}\n` : ''
+    const baseBranchBPrompt = (skillPrefix || quarantinePrefix)
+      ? `${skillPrefix}${quarantinePrefix}${rolePackedPrompt}`.slice(0, 32000)
+      : rolePackedPrompt
     const scopeNotice = norm.mode === 'workspace_write'
       ? buildWriteScopeNotice(norm.editableSlotNames, norm.readonlySlotNames)
       : ''

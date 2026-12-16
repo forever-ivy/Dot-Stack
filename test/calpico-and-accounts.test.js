@@ -653,3 +653,182 @@ test('Single-room multi-project interleaving guard + post-Ack mid-run narration 
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('Native Skill packing (skills[] + $skill auto-detect) and Dot reply file attachment auto-download -> dot_apply', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dot-skill-att-'))
+  const dataDir = path.join(tmpDir, 'data')
+  const globalSkillsDir = path.join(tmpDir, 'global-skills')
+  const workspaceDir = path.join(tmpDir, 'video-ws')
+  fs.mkdirSync(dataDir, { recursive: true })
+  fs.mkdirSync(path.join(globalSkillsDir, 'paper-storybook', 'assets', 'lib'), { recursive: true })
+  fs.mkdirSync(path.join(globalSkillsDir, 'paper-storybook', 'references'), { recursive: true })
+  fs.mkdirSync(path.join(workspaceDir, 'projects', 'story1'), { recursive: true })
+
+  fs.writeFileSync(
+    path.join(globalSkillsDir, 'paper-storybook', 'SKILL.md'),
+    '# Paper Storybook Skill\nMust use 31-degree overhead miniature papercraft table with harness.js and references/look.md.\n',
+    'utf8'
+  )
+  fs.writeFileSync(
+    path.join(globalSkillsDir, 'paper-storybook', 'assets', 'lib', 'harness.js'),
+    'export function printGround(width, depth) { return { width, depth } }\nexport function fold(panel, angle) { return angle }\n',
+    'utf8'
+  )
+  fs.writeFileSync(
+    path.join(globalSkillsDir, 'paper-storybook', 'references', 'look.md'),
+    '70% procedural 3D cardstock folds + 30% cutout standees.\n',
+    'utf8'
+  )
+  const chaptersPath = path.join(workspaceDir, 'projects', 'story1', 'chapters.mjs')
+  fs.writeFileSync(chaptersPath, 'export async function addChapters() { return [] }\n', 'utf8')
+
+  const codexAuthPath = path.join(tmpDir, 'auth.json')
+  const tok = makeTestJwt({ email: 'creator@example.com', accountId: 'acc-creator', userId: 'user-creator' })
+  fs.writeFileSync(codexAuthPath, JSON.stringify({ tokens: { access_token: tok, account_id: 'acc-creator' } }), 'utf8')
+
+  // Separate mock external blob storage (simulates *.oaiusercontent.com pre-signed SAS URL; rejects leaked Authorization header!)
+  let blobSawAuthHeader = false
+  const expectedChaptersCode = 'import { printGround, fold } from "../../skills/harness.js"\nexport async function addChapters() { return [printGround(10, 8), fold("tree", 31)] }\n'
+  const mockBlobServer = http.createServer((req, res) => {
+    if (req.headers.authorization) blobSawAuthHeader = true
+    if (req.url === '/raw/chapters-blob') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+      return res.end(expectedChaptersCode)
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(r => mockBlobServer.listen(0, '127.0.0.1', r))
+  const blobPort = mockBlobServer.address().port
+
+  const roomMessages = []
+  let lastSentBody = ''
+  const mockCalpico = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1')
+    if (url.pathname === '/me') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      return res.end(JSON.stringify({ id: 'user-creator', email: 'creator@example.com' }))
+    }
+    if (url.pathname === '/messaging/rooms') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      return res.end(JSON.stringify({ items: [{ id: 'room_creator', name: 'dot', type: 'DM' }] }))
+    }
+    if (url.pathname === '/messaging/rooms/room_creator/messages') {
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        return res.end(JSON.stringify({ items: roomMessages }))
+      }
+      if (req.method === 'POST') {
+        let raw = ''
+        req.setEncoding('utf8')
+        req.on('data', c => { raw += c })
+        req.on('end', () => {
+          const body = JSON.parse(raw)
+          lastSentBody = body.content.text
+          const uMsg = {
+            id: `u_${Date.now()}`,
+            request_id: body.request_id,
+            created_at: new Date().toISOString(),
+            account_user_id: 'user-creator',
+            content: body.content,
+          }
+          roomMessages.push(uMsg)
+
+          setTimeout(() => {
+            roomMessages.push({
+              id: `ack_${Date.now()}`,
+              created_at: new Date().toISOString(),
+              account_user_id: 'calpico-dot',
+              content: {
+                text: '会话模式：新会话\n已开启子代理数量：2\n- 子代理 1（主任务）：模型=GPT-6.3 Astra｜推理程度=Persistent\n- 子代理 2（陪跑任务）：模型=GPT-6.3 Astra｜推理程度=Low',
+              },
+            })
+          }, 10)
+
+          // Dot finishes and puts the large chapters.mjs patch inside a room file attachment (exact 772e247f step 112 case!)
+          setTimeout(() => {
+            roomMessages.push({
+              id: `att_reply_${Date.now()}`,
+              created_at: new Date().toISOString(),
+              account_user_id: 'calpico-dot',
+              content: {
+                text: '已严格按 paper-storybook 31° 微缩纸艺规范重写，完整代码见附件。',
+                attachments: [
+                  {
+                    type: 'file',
+                    file_id: 'CalpicoFile_story_1',
+                    file: {
+                      id: 'CalpicoFile_story_1',
+                      name: 'chapters.mjs',
+                      mime_type: 'text/javascript',
+                      download_url: `http://127.0.0.1:${blobPort}/raw/chapters-blob`,
+                    },
+                  },
+                ],
+              },
+            })
+          }, 45)
+
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(uMsg))
+        })
+        return
+      }
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise(r => mockCalpico.listen(0, '127.0.0.1', r))
+
+  const stack = createDotStack({
+    skipDotEnv: true,
+    mcpPort: 0,
+    uiEnabled: true,
+    uiPort: 0,
+    dataDir,
+    skillSearchDirs: [globalSkillsDir],
+    codexAuthFile: codexAuthPath,
+    calpicoBaseUrl: `http://127.0.0.1:${mockCalpico.address().port}`,
+    calpicoOptions: { pollIntervalMs: 20, settleMs: 35 },
+  })
+  const { mcpPort, uiPort } = await stack.start()
+
+  try {
+    // UI /api/state lists available skills
+    const st = await httpJson(uiPort, 'GET', '/api/state')
+    assert.ok(st.json.available_skills.some(s => s.name === 'paper-storybook'))
+
+    // Auto-detects `$paper-storybook` in prompt (and also works via explicit skills: ['paper-storybook'])
+    const jobRes = await mcpCall(mcpPort, 'dot_delegate_async', {
+      prompt: '请按照 $paper-storybook 完成 chapters.mjs 的 3D 立体纸艺场景',
+      workspace_root: workspaceDir,
+      editable_paths: ['projects/story1/chapters.mjs'],
+      count: 1,
+      mode: 'workspace_write',
+      wait_seconds: 10,
+    })
+    assert.equal(jobRes.isError, false)
+    assert.equal(jobRes.data.status, 'done')
+    assert.equal(jobRes.data.packing_report.skills_loaded.length, 1)
+    assert.equal(jobRes.data.packing_report.skills_loaded[0].name, 'paper-storybook')
+
+    // Verify SKILL.md, exported harness.js signatures, and referenced look.md were all packed and sent to Dot!
+    assert.ok(lastSentBody.includes('[Mandatory Skill Specification Loaded: paper-storybook'))
+    assert.ok(lastSentBody.includes('printGround(width, depth)'))
+    assert.ok(lastSentBody.includes('70% procedural 3D cardstock folds'))
+
+    // Verify Dot's room file attachment was automatically downloaded (without leaking Bearer header!) and converted to Unified Diff!
+    assert.equal(blobSawAuthHeader, false)
+    assert.equal(jobRes.data.result.diffs.length, 1)
+    assert.equal(jobRes.data.result.diffs[0].name, 'chapters.mjs')
+
+    const applyRes = await mcpCall(mcpPort, 'dot_apply', { job_id: jobRes.data.job_id })
+    assert.equal(applyRes.isError, false)
+    assert.equal(fs.readFileSync(chaptersPath, 'utf8'), expectedChaptersCode)
+  } finally {
+    await stack.stop()
+    await new Promise(r => mockCalpico.close(r))
+    await new Promise(r => mockBlobServer.close(r))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

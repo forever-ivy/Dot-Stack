@@ -113,9 +113,9 @@ interface JobDetail {
     sent_slots?: number
     total_kb?: number
     delta_saved_kb?: number
-    loaded_skills?: { name: string; scope: string; bytes: number }[]
     media_probed?: { name: string; ok: boolean }[]
     media_cache_hits?: number
+    skills_loaded?: { name: string; scope: string; bytes: number; included_files?: string[] }[]
   } | null
   token_usage?: {
     total_tokens: number
@@ -734,15 +734,17 @@ export function App() {
       if (dbgCount !== 'auto') payload.count = Number(dbgCount)
       if (dbgEffort !== '__default__') payload.effort = dbgEffort
       if (dbgNewSession) payload.new_session = true
-      const skillList = dbgSkills
-        .split(/[,，\s]+/)
-        .map(s => s.trim())
-        .filter(Boolean)
-      if (skillList.length > 0) payload.skills = skillList
       if (dbgWorkspaceRoot.trim()) {
         payload.workspace_root = dbgWorkspaceRoot.trim()
         payload.include_repo_map = true
         payload.include_git_diff = true
+      }
+      const parsedSkills = dbgSkills
+        .split(/[,，\s]+/)
+        .map(s => s.trim().replace(/^[$@/]+/, ''))
+        .filter(Boolean)
+      if (parsedSkills.length > 0) {
+        payload.skills = parsedSkills
       }
 
       const res = await api<{ job: JobDetail }>('/api/jobs', {
@@ -953,8 +955,8 @@ export function App() {
     '   - 凡涉及**方案规划、架构审查、编写/新增/修改业务代码、排查修复 Bug**，**必须全程交由 `dot_delegate_async` 让 Dot 产出方案与代码 Diff**。',
     '   - **严禁**你在未调 Dot、或在等待 `dot_job`（`status === "running"`）期间，自己在本地另起炉灶手写代码实现、自己改文件反复调试。唯一例外：用户明确说“不用走 dot，你直接改”。',
     '2. **你在本地只负责 3 件轻活**：',
-    '   - **派发前轻取证与挂载 Skill（≤3 步）**：用 `ls / rg / git status` 确认路径，传 `workspace_root` + `editable_paths`（支持新目录新文件路径）+ `readonly_paths`，**绝不把大段源码全文贴进参数**；**凡任务涉及任何本机 Skill（如 `paper-storybook` 等），必传 `skills: ["<skill-name>"]`**（若有同系列标杆项目代码也一并放入 `readonly_paths`），使云端 Dot 完整获得 `SKILL.md` 与引擎库 API 规范；',
-    '   - **落盘应用**：收到 Dot 返回的 `diffs`（含自动拉取的房间代码/补丁附件）后调 `dot_apply(job_id)` 原子写盘（回退用 `dot_revert(job_id)`）；',
+    '   - **派发前轻取证（≤3 步）**：用 `ls / rg / git status` 确认路径，传 `workspace_root` + `editable_paths`（支持新目录新文件路径）+ `readonly_paths`，**绝不把大段源码全文贴进参数**；若任务涉及任何本地 Skill（如 `paper-storybook` 等），**必须传入 `skills: ["<skill-name>"]`**（同时把已有范例文件加入 `readonly_paths`），让 Dot 自动加载完整 `SKILL.md` 与引擎库规范；',
+    '   - **落盘应用**：收到 Dot 返回的 `diffs` 后调 `dot_apply(job_id)` 原子写盘（回退用 `dot_revert(job_id)`）；',
     '   - **跑测试与回传报错**：落盘后在本地运行编译/测试命令；**若测试报错，禁止自己瞎改代码调试**，把精简报错栈放入 `command_outputs` 调 `dot_delegate_async(count: 1)` 续聊让 Dot 修复（最多回炉 2 轮）。',
     '',
     '# 调用与调度规则',
@@ -1606,16 +1608,16 @@ export function App() {
                             ? `${(selectedJob.packing_report.editable_count || 0) + (selectedJob.packing_report.readonly_count || 0)} 文件(合并) · ${selectedJob.packing_report.total_kb} KB`
                             : `${selectedJob.packing_report.sent_slots} 文件 · ${selectedJob.packing_report.total_kb} KB`}
                         </span>
+                        {selectedJob.packing_report.skills_loaded?.length ? (
+                          <Badge variant="emerald" className="font-mono text-[11px]">
+                            Skill: {selectedJob.packing_report.skills_loaded.map(s => s.name).join(', ')}
+                          </Badge>
+                        ) : null}
                         {selectedJob.packing_report.delta_saved_kb ? (
                           <Badge variant="emerald" className="text-[11px]">
                             省重传 {selectedJob.packing_report.delta_saved_kb} KB
                           </Badge>
                         ) : null}
-                        {selectedJob.packing_report.loaded_skills?.map(sk => (
-                          <Badge key={sk.name} variant="secondary" className="font-mono text-[11px]">
-                            Skill · {sk.name}
-                          </Badge>
-                        ))}
                         {selectedJob.packing_report.media_probed?.length ? (
                           <span>
                             · {selectedJob.packing_report.media_cache_hits ? '音画秒读(缓存)' : '含音画指标'}
@@ -2233,13 +2235,13 @@ export function App() {
               <input
                 value={dbgWorkspaceRoot}
                 onChange={e => setDbgWorkspaceRoot(e.target.value)}
-                placeholder="可选：项目绝对路径 workspace_root"
+                placeholder="可选：workspace_root 绝对路径"
                 className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--card)] px-2.5 font-mono text-[12px]"
               />
               <input
                 value={dbgSkills}
                 onChange={e => setDbgSkills(e.target.value)}
-                placeholder="可选：挂载本机 Skill（如 paper-storybook）"
+                placeholder="可选：加载本机 Skill（如 paper-storybook）"
                 className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--card)] px-2.5 font-mono text-[12px]"
               />
             </div>

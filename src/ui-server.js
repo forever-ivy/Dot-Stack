@@ -259,6 +259,10 @@ function createUiServer({
         : readCredentialStatus(config.magpieStateFile)
       const accountsState = accountManager ? accountManager.getPublicState() : null
       const computerUse = typeof computerUseInspector === 'function' ? computerUseInspector() : null
+      const skillsList = listAvailableSkills({ customDirs: config.skillSearchDirs }).map(s => ({
+        name: s.name,
+        scope: s.scope,
+      }))
       return sendJson(res, 200, {
         version: pkg.version,
         channel: bridge?.details?.provider || 'calpico-native',
@@ -270,7 +274,7 @@ function createUiServer({
         valid_efforts: VALID_EFFORTS,
         valid_modes: VALID_MODES,
         presets: listPresetSummaries(config.presetsFile),
-        available_skills: listAvailableSkills(),
+        available_skills: skillsList,
         running_count: jobStore.countRunning(),
         settings: settingsStore.get(),
         credentials: creds,
